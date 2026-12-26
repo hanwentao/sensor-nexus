@@ -2,29 +2,25 @@
 
 [中文](README.md) | English
 
-A lightweight HTTP API service for sensors on Raspberry Pi and other Linux devices. It uses Python's standard-library HTTP server and [`smbus2`](https://pypi.org/project/smbus2/) for I2C access, with no web framework or virtual environment required on the target device. It requires Python 3.10 or newer and is designed to run directly with the system Python on Raspberry Pi OS.
+A lightweight HTTP API service for sensors on Raspberry Pi and other Linux devices. It is built with the **Python standard-library HTTP server + `smbus2`**, requires no web framework or virtual environment, requires Python 3.10 or newer, and runs directly with the system Python on Raspberry Pi OS. Apart from `smbus2` (needed to talk to I2C hardware), runtime code uses only the Python standard library (`dependencies = []` in `pyproject.toml`), and `smbus2` is imported lazily when a BME280 bus is first opened.
 
-Currently supported hardware:
-
-- **Bosch BME280** temperature, barometric pressure, and relative humidity sensor over I2C (`driver: "bme280"`). The driver verifies chip ID `0x60`, so BMP280 or other I2C sensors are not accepted by this driver.
-
-The codebase is organized as a small driver-plugin architecture for adding other sensors later.
+Currently supported hardware is the **Bosch BME280** (temperature, barometric pressure, and relative humidity over I2C, `driver: "bme280"`). The driver verifies chip ID `0x60`, so BMP280 and other I2C devices are not accepted. The codebase is organized as a driver-plugin architecture so more sensors can be added later.
 
 ## Features
 
-- **BME280 forced-mode driver**: performs an on-demand measurement per read, checks chip ID `0x60`, applies Bosch's floating-point compensation formulas, and uses 2x temperature, 16x pressure, and 1x humidity oversampling with IIR filter coefficient 16. On I/O errors it closes the bus, reopens it, and retries once before raising `SensorError`. Access is protected by locks for multi-threaded HTTP use.
-- **Calibration and environmental conversions**: temperature, humidity, and pressure offsets; optional Magnus-formula relative-humidity compensation for temperature offsets (water-vapor partial pressure held constant); sea-level pressure (QNH) calculation from site altitude using an ISA formula.
-- **Multiple sensor instances**: configure several BME280 instances on different buses or I2C addresses, each with its own `id`, calibration parameters, and `log_enabled` flag.
-- **Unified JSON REST API**: versioned `/api/v1/...` routes served over HTTP/1.1 with `Content-Length`, `Content-Type: application/json; charset=utf-8`, CORS (`Access-Control-Allow-Origin: *`), and `Cache-Control: no-store`. Unmatched routes return 404.
-- **Periodic JSONL data logging**: a background thread appends readings at a fixed interval. At logging time, one sensor's read failure is reported to stderr (journald under systemd) and does not block other sensors from being recorded.
-- **Flexible execution**: run directly from a source checkout without installing, or deploy with the provided systemd unit and installation script. Flat calibration JSON files with calibration and logging fields can be imported.
+- **BME280 driver**: performs an on-demand measurement in forced mode, checks chip ID `0x60`, and applies Bosch's floating-point compensation formulas with 2x temperature, 16x pressure, and 1x humidity oversampling and IIR filter coefficient 16. On I/O, runtime, or timeout errors it closes the bus, reopens it, and retries once before raising `SensorError`. Access is protected by locks for multi-threaded HTTP requests.
+- **Calibration and environmental conversions**: temperature, pressure, and humidity offsets; Magnus-formula relative-humidity compensation for temperature offsets (water-vapor partial pressure held constant); and sea-level pressure (QNH) calculation from site altitude using the ISA formula.
+- **Multiple sensor instances**: configure several BME280 instances on different buses or I2C addresses, each with its own `id`, calibration parameters, `log_enabled` flag, and `options` dictionary.
+- **Unified JSON REST API**: versioned `/api/v1/...` routes served over HTTP/1.1 with `Content-Length` and `Content-Type: application/json; charset=utf-8`, plus CORS (`Access-Control-Allow-Origin: *`) and `Cache-Control: no-store` by default. Unmatched GET paths return 404, and `POST`/`PUT`/`DELETE`/`PATCH` return 405.
+- **Periodic JSONL data logging**: a background thread appends readings as JSON Lines (JSONL) at a fixed interval and records an initial batch immediately on start. One sensor's read failure is reported to stderr (journald under systemd) and does not block other sensors from being written.
+- **Flexible execution and calibration import**: run directly from a source checkout without installing, or deploy with the provided systemd unit template and installation script. Flat calibration JSON files can be imported through `--config` or `--calibration-file`.
 
 ## Project layout
 
 ```text
 sensor-nexus/
 ├── sensor_nexus/               # Python package (can be run directly with python3 -m sensor_nexus)
-│   ├── cli.py                  # CLI arguments, startup sequence, signal handling, graceful shutdown
+│   ├── cli.py                  # CLI arguments, startup checks, signal handling, graceful shutdown
 │   ├── config.py               # JSON config loading, CLI merging, validation, flat calibration import
 │   ├── calibration.py          # Offsets, Magnus humidity compensation, ISA sea-level pressure
 │   ├── http_server.py          # ThreadingHTTPServer and REST request handler
@@ -47,13 +43,15 @@ sensor-nexus/
 
 | BME280 pin | Raspberry Pi physical pin | Notes |
 |---|---|---|
-| VCC / VIN | Pin 1 (3.3V) | If using a 5 V-tolerant breakout board with its own regulator, follow that board's specifications |
+| VCC / VIN | Pin 1 (3.3V) | If using a 5 V-tolerant breakout board with its own regulator, you may also connect Pin 2 (5V) according to that board's specifications |
 | GND | Pin 6 (GND) | Ground |
 | SDA | Pin 3 (GPIO2 / SDA1) | I2C data |
 | SCL | Pin 5 (GPIO3 / SCL1) | I2C clock |
 | SDO | Open/high for `0x77`, GND for `0x76` | Selects the I2C slave address on most modules; check your breakout board's labeling |
 
 ### 2. Enable I2C and install dependencies
+
+On Raspberry Pi OS, run:
 
 ```bash
 sudo raspi-config          # Interface Options -> I2C -> Enable (then reboot if prompted)
@@ -64,7 +62,7 @@ i2cdetect -y 1             # Verify an address such as 76 or 77 appears on bus 1
 
 Always check the real bus and address on the target hardware rather than assuming `0x77`. If an address has no device attached, reads typically fail with `Errno 121 Remote I/O error`.
 
-Runtime code uses only the Python standard library except for `smbus2`, which is imported lazily when a BME280 bus is first opened. On Raspberry Pi OS, install it with apt as shown above. In environments where pip is used, the optional extra `pip install '.[bme280]'` installs `smbus2>=0.4`.
+Runtime code uses only the Python standard library except for `smbus2` (imported lazily when a BME280 bus is first opened). On Raspberry Pi OS, install it with apt as shown above. In environments where pip is used, the optional extra `pip install '.[bme280]'` installs `smbus2>=0.4`.
 
 ### 3. Permissions for non-root execution
 
@@ -74,11 +72,11 @@ By default the systemd unit runs as `root`. To run it as an unprivileged user, a
 sudo usermod -aG i2c <user>
 ```
 
-The user must re-login (or the service must be restarted with the supplementary group configured in systemd) for group membership to apply. See [Running as a non-root user](#running-as-a-non-root-user) for the systemd settings.
+The user must re-login (or the service must be restarted with the supplementary group configured in systemd) for group membership to apply. See the later section “Running as a non-root user” for the systemd settings.
 
 ## Quick start
 
-Run these commands from the repository root. No installation step is needed for development or manual runs, but the target host must have `smbus2` installed to communicate with real hardware.
+Run these commands from the repository root. No installation step is needed for development or manual runs — start with `python3 -m sensor_nexus` (Python 3.10 or newer required), but `smbus2` must be installed to communicate with real hardware.
 
 ### 1. Run with defaults
 
@@ -97,7 +95,7 @@ curl -s http://127.0.0.1:8000/api/v1/sensors/bme280
 
 ### 2. Override parameters from the CLI or import a flat calibration file
 
-All numeric calibration values below are synthetic examples:
+All numeric calibration and altitude values below are synthetic examples:
 
 ```bash
 python3 -m sensor_nexus \
@@ -114,21 +112,23 @@ To import a flat calibration JSON file instead of individual offset flags:
 python3 -m sensor_nexus --calibration-file /tmp/calibration.json
 ```
 
-The flat calibration file may contain `enabled`, `temp_offset`, `pressure_offset`, `humidity_offset`, `rh_temp_compensation`, and `altitude_m`. If it also contains `log_file` or `log_interval_seconds`, `log_file` is used unless `--log-file` is given, and `log_interval_seconds` is used unless `--log-interval` is given.
+The flat calibration file may contain `enabled`, `temp_offset`, `pressure_offset`, `humidity_offset`, `rh_temp_compensation`, and `altitude_m`. If it also contains `log_file` or `log_interval_seconds`, the former takes effect when no non-null path is supplied via `--log-file` or config-file `logging.file`, and the latter takes effect when `--log-interval` is not given and the config file does not set `logging.interval_seconds`.
 
 The program **never** loads a calibration file implicitly. Calibration JSON files must be supplied explicitly through `--config` or `--calibration-file`, or set via calibration CLI flags.
 
 ### 3. Run with a JSON configuration file
 
 ```bash
-cp config.example.json /tmp/sensor-nexus-config.json
-# Edit /tmp/sensor-nexus-config.json as needed, then:
-python3 -m sensor_nexus --config /tmp/sensor-nexus-config.json
+cp config.example.json config.json
+# Edit config.json (ignored by .gitignore), then:
+python3 -m sensor_nexus --config config.json
 ```
+
+A JSON configuration file is recommended for multi-sensor setups or systemd deployments.
 
 ## Configuration
 
-A complete single-sensor configuration is shown in `config.example.json`:
+A complete single-sensor configuration from `config.example.json` is shown below:
 
 ```json
 {
@@ -161,7 +161,7 @@ A complete single-sensor configuration is shown in `config.example.json`:
 }
 ```
 
-Unknown keys inside `server`, `logging`, each `sensors[i]` entry, and each `calibration` object are rejected with an `Error: invalid configuration: ...` message. Boolean fields must be JSON booleans (`true` or `false`), not `0` or `1`.
+Unknown keys inside `server`, `logging`, each `sensors[i]` entry, each `calibration` object, and flat calibration files are rejected with an `Error: invalid configuration: ...` message. Boolean fields (`strict_startup`, `log_enabled`, `enabled`, `rh_temp_compensation`) must be JSON booleans (`true` or `false`), not `0` or `1`.
 
 ### `server` fields
 
@@ -174,9 +174,9 @@ Unknown keys inside `server`, `logging`, each `sensors[i]` entry, and each `cali
 #### What `strict_startup` does and does not control
 
 - With `strict_startup: true`, after constructing sensor objects the process checks them sequentially with `read()`, stopping at the first failure. If any sensor fails, all created sensors are closed, `Error: sensor startup check failed: ...` is written, and the process exits with status `1` before serving HTTP.
-- With `strict_startup: false` (the default), the same startup warm-up read is still attempted for each sensor so initial status is populated. Failures only print a `Warning: sensor '<id>' not readable at startup: ...` line to stderr. The HTTP server still starts, and subsequent requests attempt fresh reads.
-- Runtime retry behavior is independent of `strict_startup`: sensor I/O errors are retried once inside the BME280 driver, and endpoints return `503` while a sensor remains unreadable. Once the hardware recovers, subsequent requests succeed without restarting the service.
-- `strict_startup` only controls startup sensor reads. It does **not** make configuration errors, HTTP port bind failures, or data-logger file open/permission errors non-fatal; those always abort startup.
+- With `strict_startup: false` (the default), the same startup warm-up `read()` is still attempted for each sensor so initial status is populated. Failures only print a `Warning: sensor '<id>' not readable at startup: ...` line to stderr. The HTTP server still starts, and subsequent requests attempt fresh reads.
+- Runtime retry behavior is independent of `strict_startup`: the BME280 driver closes and reopens the bus and retries once on read errors, and endpoints return `503` while a sensor remains unreadable. Once the hardware recovers, subsequent requests succeed without restarting the service.
+- `strict_startup` only controls startup sensor read checks. It does **not** make configuration errors, HTTP port bind failures, or data-logger file open/permission errors non-fatal; those always abort startup.
 
 Under systemd with `Restart=always` and `RestartSec=5` (the defaults in this repository), `strict_startup: true` plus an unreadable sensor causes the service to exit and be restarted every 5 seconds until the sensor becomes readable. With `strict_startup: false`, the HTTP API stays up and exposes health/status endpoints while sensor-reading endpoints report failures.
 
@@ -202,10 +202,10 @@ Logging startup behavior:
 | `id` | string, required | Instance identifier matching `^[A-Za-z0-9_-]+$`; used in URLs and JSON output |
 | `driver` | string, `"bme280"` | Driver name; must be registered in `sensor_nexus.sensors.DRIVERS` (currently only `"bme280"`) |
 | `bus` | integer, `1` | I2C bus number, `>= 0` (e.g. `1` corresponds to `/dev/i2c-1`) |
-| `address` | string or integer, `"0x77"` | I2C address as a `"0x..."` hex string or decimal integer/string in range `0x03`–`0x77`; booleans are rejected |
+| `address` | string or integer, `"0x77"` | I2C address in range `0x03`–`0x77` as a hex string (`"0x76"`), decimal integer (`118`), or decimal string (`"118"`); booleans are rejected |
 | `log_enabled` | boolean, `true` | Whether this sensor is included in periodic writes to `logging.file`; HTTP endpoints still expose it when `false` |
 | `calibration` | object, defaults below | Per-instance calibration parameters |
-| `options` | object, `{}` | Optional free-form dictionary accepted by the schema for driver extensions; must be a JSON object. The built-in `bme280` driver currently ignores it |
+| `options` | object, `{}` | Optional free-form dictionary for driver extensions; must be a JSON object. The built-in `bme280` driver currently ignores it |
 
 In `GET /api/v1/sensors`, hardware `address` is always reported as a lowercase two-digit hexadecimal string such as `"0x76"` or `"0x77"`, even if the configuration used a decimal integer.
 
@@ -213,29 +213,30 @@ In `GET /api/v1/sensors`, hardware `address` is always reported as a lowercase t
 
 | Field | Type / default | Description |
 |---|---|---|
-| `enabled` | boolean, `true` | Whether temperature/humidity/pressure offsets and humidity temperature compensation are applied |
+| `enabled` | boolean, `true` | Whether temperature, pressure, and humidity offsets and humidity temperature compensation are applied |
 | `temp_offset` | number, `0.0` | Temperature offset in °C: `displayed_temperature = raw_temperature + temp_offset` |
 | `pressure_offset` | number, `0.0` | Station-pressure offset in hPa: `displayed_pressure = raw_pressure + pressure_offset` |
 | `humidity_offset` | number, `0.0` | Relative-humidity offset in %RH, added after temperature compensation; result is clamped to `0`–`100` |
 | `rh_temp_compensation` | boolean, `true` | When `enabled` is `true` and `temp_offset != 0`, recompute RH with the Magnus saturation-vapor-pressure formula so water-vapor partial pressure is preserved |
-| `altitude_m` | number or `null`, `null` | Site altitude in meters. When set, adds `pressure_sea_level_hpa` (QNH via the ISA formula) to `values` |
+| `altitude_m` | number or `null`, `null` | Site altitude in meters. When non-null, adds `pressure_sea_level_hpa` (QNH via the ISA formula) to `values` |
 
-All returned `values` numbers are rounded to two decimal places. Humidity from raw compensation is also clamped to `0`–`100`.
+All returned `values` numbers are rounded to two decimal places. Humidity from raw chip compensation is also clamped to `0`–`100`.
 
-> **Note on `enabled: false` and `altitude_m`:** `altitude_m` conversion is independent of `enabled`. Even when `calibration.enabled` is `false` (so `temp_offset`, `pressure_offset`, and `humidity_offset` are ignored), setting `altitude_m` still adds `pressure_sea_level_hpa`, computed from the un-offset station pressure.
+> **Note on `enabled: false` and `altitude_m`:** `altitude_m` conversion is independent of `enabled`. Whenever `altitude_m` is non-null, `pressure_sea_level_hpa` is emitted: with `enabled: true` it is computed from the station pressure after adding `pressure_offset`; with `enabled: false` no offsets are applied and it is computed from the raw station pressure.
 
 ### Configuration precedence and merge rules
 
-Precedence for corresponding settings is: **explicit CLI arguments > configuration file > built-in defaults**.
+Overall precedence for corresponding settings is: **explicit CLI arguments > configuration file > built-in defaults**.
 
-- `--host`, `--port`, and `--log-interval` override their config-file counterparts when explicitly provided. `--log-file` overrides `logging.file` when non-null; omitting it leaves `logging.file` (including `null`) unchanged. `--strict-startup` can force `strict_startup` to `true`, but there is no CLI flag to force a config-file `strict_startup: true` back to `false`.
-- **Implicit default sensor:** when the configuration file does not contain a `sensors` array (and is not a flat calibration document), a single default BME280 sensor is created (`id: "bme280"`, `bus: 1`, `address: "0x77"`). The following single-sensor CLI options apply to it:
+- **General overrides:** `--host`, `--port`, and `--log-interval` override their config-file counterparts when explicitly provided. `--log-file` overrides `logging.file` when explicitly given; when omitted, the config file's `logging.file` (including `null`) is kept, and `log_file` from a calibration file is used as a fallback only if there is still no logging path. `--strict-startup` can force `strict_startup` to `true`, but there is no CLI flag to force a config-file `strict_startup: true` back to `false`.
+- **Implicit default sensor:** when the configuration has no `sensors` array (including no `--config`, a regular config without `sensors`, or a flat calibration document), a single default BME280 sensor is created (`id: "bme280"`, `bus: 1`, `address: "0x77"`). The following single-sensor CLI options apply to it:
   - `--sensor-id`, `--bus`, `--address`
   - `--calibration-file` (imports a flat calibration JSON file)
   - `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, `--no-calibration`
-- **Explicit `sensors` array:** if the configuration file contains `sensors`, passing any of `--sensor-id`, `--bus`, `--address`, `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, or `--no-calibration` raises `ValueError` to avoid silently modifying multiple sensor instances. Put these settings in each sensor's entry instead.
-- Use `--calibration-file` for importing into the implicit default sensor. For multi-sensor configurations with a `sensors` array, specify each sensor's `calibration` object directly in the JSON file.
-- **Flat calibration JSON:** passing a flat calibration JSON file directly with `--config` is supported when it has no `sensors` key and contains calibration or logging fields (`temp_offset`, `log_file`, etc.). Its calibration keys and `log_file` / `log_interval_seconds` are mapped into the implicit default sensor configuration. Do not mix top-level calibration keys with nested `server` or `logging` sections; use a `sensors` array for new configurations.
+- **Explicit `sensors` array conflicts:** if the configuration file contains `sensors`, passing `--sensor-id`, `--bus`, `--address`, `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, or `--no-calibration` is rejected (`load_config` raises `ValueError`, and the CLI exits with an error) to avoid silently modifying multiple sensor instances. Put these settings in each sensor's JSON entry instead.
+- **Special case for `--calibration-file`:** it imports a flat calibration file into the implicit default sensor and may contain calibration keys plus `log_file` / `log_interval_seconds`; any other keys are rejected. Combining it with a config file that defines `sensors` does **not** trigger the conflict above, but its calibration keys are not applied to the instances in `sensors` (configure `calibration` on each multi-sensor entry instead); only `log_file` / `log_interval_seconds` still act as logging fallbacks with the precedence described above. Also, combining a flat-calibration `--config` with `--calibration-file` is rejected.
+- **No implicit calibration loading:** the program never reads calibration JSON from the home directory or any default location automatically; it must be specified explicitly via `--config`, `--calibration-file`, or calibration CLI flags.
+- **Flat calibration JSON via `--config`:** a JSON document is treated as flat calibration when it has no `sensors` key and contains at least one calibration key or `log_file` / `log_interval_seconds`. Its calibration keys map to the default sensor and its `log_file` / `log_interval_seconds` map to logging configuration. Such a document cannot contain any other top-level keys (including `server` or `logging` sections); use a standard structure with `sensors` for multi-sensor or full configurations.
 
 ### CLI reference
 
@@ -272,7 +273,7 @@ Common startup errors and causes:
 - `Error: invalid configuration: ...` — invalid JSON syntax, unknown section keys, duplicate/invalid sensor IDs, out-of-range port or address, non-boolean flags, or conflicting single-sensor CLI overrides with a `sensors` array.
 - `Error: cannot start data logger: [Errno 13] Permission denied: ...` — the configured `logging.file` cannot be opened for append by the service user. Fix directory/file ownership or point `logging.file` to a directory writable by that user; `strict_startup: false` does not bypass this check.
 - `Error: cannot bind HTTP server on ...: [Errno 98] Address already in use` — another process (for example an earlier service instance or a different web service) is already listening on that port. The installer intentionally does not kill processes on the port.
-- `Warning: sensor '...' not readable at startup: ...` — with `strict_startup: false`, startup continues; verify `i2cdetect -y <bus>` and check that `address` matches the populated address and that the module is a BME280 (`chip ID 0x60`).
+- `Warning: sensor '...' not readable at startup: ...` — with `strict_startup: false`, startup continues; verify `i2cdetect -y <bus>` and check that `address` matches the populated address and that the module is a BME280 (chip ID `0x60`).
 
 ## HTTP API
 
@@ -283,7 +284,7 @@ All endpoints return JSON with these common headers:
 - `Cache-Control: no-store`
 - `Access-Control-Allow-Origin: *`
 
-The server uses HTTP/1.1 and `ThreadingHTTPServer`. Only `GET` and `OPTIONS` are API methods. Query strings are ignored when routing, and trailing slashes on known paths are tolerated.
+The server uses HTTP/1.1 and `ThreadingHTTPServer`. The only API methods are `GET` and `OPTIONS`: query strings are ignored when routing, and trailing slashes on known paths are tolerated.
 
 | Method | Path | Description | Status codes |
 |---|---|---|---|
@@ -328,7 +329,7 @@ With `altitude_m` set to `100.0`, synthetic values look like:
 - `timestamp` is an ISO 8601 local-time string with timezone offset, to second precision, generated after the sensor read finishes.
 - `pressure_sea_level_hpa` is present only when `altitude_m` is non-null.
 
-If reading fails (`503`), the body is:
+If reading fails (`503`), the body looks like:
 
 ```json
 {
@@ -336,6 +337,8 @@ If reading fails (`503`), the body is:
   "sensor": "bme280"
 }
 ```
+
+An unknown `id` returns `404` with a body such as `{"error": "sensor '<id>' not found"}`, and other unmatched GET paths return `{"error": "not found"}`.
 
 ### `GET /api/v1/readings`
 
@@ -406,7 +409,7 @@ When `logging.file` is set to a path:
 1. `DataLogger.start()` opens (and creates if needed) the file in append mode.
 2. If an existing non-empty file does not end with `\n`, a newline is written first so subsequent JSON objects stay on separate lines.
 3. The background thread writes an initial record immediately on start, then waits `interval_seconds` and repeats. Scheduling uses a monotonic clock to avoid cumulative drift; if the loop falls behind schedule, the next run is rescheduled relative to the current time.
-4. Each successful, `log_enabled: true` sensor produces one compact JSON line identical in shape to `GET /api/v1/sensors/{id}`:
+4. Each successful, `log_enabled: true` sensor produces one compact JSON line with the same structure as `GET /api/v1/sensors/{id}`:
 
    ```json
    {"sensor": "bme280", "driver": "bme280", "timestamp": "2026-01-01T12:00:00+00:00", "values": {"temperature_c": 25.0, "pressure_hpa": 1013.25, "humidity_percent": 50.0}}
@@ -417,7 +420,7 @@ When `logging.file` is set to a path:
 Operational notes:
 
 - The logger keeps the file handle open for the lifetime of the process. If an external tool rotates logs by renaming the file, restart `sensor-nexus` afterward (or use a rotation mechanism such as `copytruncate` that writes through the existing inode), otherwise the process continues writing to the renamed inode.
-- `PrivateTmp=true` in the default systemd unit gives the service a private `/tmp` namespace. Avoid using `/tmp/...` for persistent service logs under systemd; use a dedicated directory such as `/var/log/sensor-nexus/` whose ownership permits the service user to write to it.
+- `PrivateTmp=true` in the default systemd unit gives the service a private `/tmp` namespace. Avoid using `/tmp/...` for persistent service logs under systemd (the `/tmp` example in Quick start is for foreground manual runs); use a dedicated directory such as `/var/log/sensor-nexus/` whose ownership permits the service user to write to it.
 
 ## Deploying on a Raspberry Pi (systemd)
 
@@ -425,7 +428,7 @@ These commands are run on the target Raspberry Pi. Deployment never automaticall
 
 ### Option 1: Use the installation script
 
-Copy the project to the Pi (for example, from a workstation):
+Copy the project to the Pi (for example, from a workstation; replace `<user>` and `<pi-host>` with the target username and host):
 
 ```bash
 rsync -av --exclude '__pycache__' ./ <user>@<pi-host>:~/sensor-nexus/
@@ -436,20 +439,20 @@ Then on the Pi:
 ```bash
 cd ~/sensor-nexus
 sudo ./deploy/install.sh
-# Or install and immediately start/restart the service:
+# Or, after checking the config, install and immediately start/restart the service:
 sudo ./deploy/install.sh --start
 ```
 
 `install.sh` must run as root and behaves as follows:
 
 1. Checks that `python3` exists and that `import smbus2` succeeds; if `smbus2` is missing, it runs `apt-get update` and installs `python3-smbus2`.
-2. Copies `sensor_nexus/` into `/opt/sensor-nexus/` (replacing `/opt/sensor-nexus/sensor_nexus` and removing `__pycache__` directories) and copies `README.md` there if present.
-3. Creates `/etc/sensor-nexus/config.json` from `config.example.json` **only if it does not already exist**. An existing config file is never overwritten or modified by the installer.
+2. Installs `sensor_nexus/` into `/opt/sensor-nexus/` (replacing `/opt/sensor-nexus/sensor_nexus` and removing `__pycache__` directories) and copies `README.md` there if present.
+3. Creates `/etc/sensor-nexus/config.json` from `config.example.json` **only if it does not already exist**. The installer never overwrites or modifies an existing config file.
 4. Copies `deploy/sensor-nexus.service` to `/etc/systemd/system/sensor-nexus.service` (overwriting that unit file), runs `systemctl daemon-reload`, and enables `sensor-nexus.service` to start at boot. Drop-in overrides in `/etc/systemd/system/sensor-nexus.service.d/` are left intact.
 5. Checks with `ss` whether the configured TCP port is already listening and prints a warning if so, without killing or stopping the process using it.
 6. Without `--start`, leaves service start/restart to you. If a new version of the code is installed over an already-running service, run `sudo systemctl restart sensor-nexus` (or pass `--start`) so the running process picks up the new code.
 
-After confirming the configuration and making sure the configured TCP port is free:
+After confirming the configuration and making sure the configured TCP port is free, start the service and inspect its status:
 
 ```bash
 sudo systemctl start sensor-nexus
@@ -470,13 +473,15 @@ curl -s http://127.0.0.1:8000/api/v1/sensors/bme280
 ```bash
 sudo mkdir -p /opt/sensor-nexus /etc/sensor-nexus
 sudo cp -r sensor_nexus README.md /opt/sensor-nexus/
-# First deployment only; omit this line if you already have a tuned config:
+# First deployment only; omit the next line if you already have a tuned config:
 sudo cp config.example.json /etc/sensor-nexus/config.json
 sudoedit /etc/sensor-nexus/config.json
 sudo cp deploy/sensor-nexus.service /etc/systemd/system/sensor-nexus.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now sensor-nexus
 ```
+
+Manual deployment also requires `python3-smbus2` to be installed for the system Python in advance.
 
 ### Default systemd unit behavior
 
@@ -550,33 +555,34 @@ python3 -m unittest tests.test_bme280.BME280DriverTests.test_chip_id_mismatch_ra
 # Show CLI help without installing
 python3 -m sensor_nexus --help
 
-# Run on an ephemeral localhost port (still requires hardware unless mocked)
+# Run on an ephemeral localhost port (without hardware, default non-strict startup still serves HTTP; reads return 503)
 python3 -m sensor_nexus --host 127.0.0.1 --port 0
 ```
 
-Coverage includes: BME280 register initialization order (`CTRL_HUM` before `CTRL_MEAS` on each forced-mode cycle), calibration register parsing and sign extension, Bosch reference compensation vectors (`ADC 519888` -> `25.08°C`), forced-mode timing and timeouts, I2C disconnect/reconnect retries, Magnus RH compensation and sea-level pressure formulas, multi-sensor config merging and CLI conflicts, JSONL appending and per-sensor error isolation, REST routes/status codes/headers, and strict vs non-strict startup plus SIGTERM cleanup.
+Coverage includes: BME280 register initialization order (`CTRL_HUM` before `CTRL_MEAS` on each forced-mode cycle), calibration register parsing and sign extension, Bosch reference compensation vectors (ADC `519888` → `25.08°C`), forced-mode timing and timeouts, I2C disconnect/reconnect retries, Magnus RH compensation and sea-level pressure formulas, multi-sensor config merging and CLI conflicts, JSONL appending and per-sensor error isolation, REST routes, status codes, and headers, and strict vs non-strict startup plus SIGTERM cleanup.
 
 No pytest, linter, formatter, type checker, Makefile, or CI workflow is configured in this repository; use `unittest` directly.
 
 ## Extending with a new sensor driver
 
 1. Create a module under `sensor_nexus/sensors/` and subclass `Sensor` from `sensor_nexus/sensors/base.py`.
-2. Set the class attribute `driver` (for example `driver = "my_sensor"`). Implement:
+2. Set the class attribute `driver` (for example `driver = "my_sensor"`) and implement:
    - `_read_values(self) -> dict[str, float]` — perform a fresh measurement and return calibrated physical-value fields only (do **not** include `timestamp`; `Sensor.read()` wraps your dict as `{sensor, driver, timestamp, values}`). Apply calibration as appropriate for the driver.
-   - `_describe_hardware(self) -> dict` — return static hardware metadata such as `bus` and `address`. This method is called while holding `self._lock` and **must not perform I/O** (or call methods that acquire the same non-reentrant lock).
-   - Optionally override `close(self)` to release hardware handles cleanly (called under `self._lock`) and `_describe_calibration(self) -> dict` if calibration metadata should appear in `GET /api/v1/sensors`.
-3. Register the class/factory in `DRIVERS` in `sensor_nexus/sensors/__init__.py`. `SensorConfig` validates `driver in DRIVERS` automatically.
+   - `_describe_hardware(self) -> dict` — return static hardware metadata such as `bus` and `address`. This method is called while holding `self._lock` and **must not perform I/O** or reacquire the same non-reentrant lock.
+   - Optionally override `close(self)` to release underlying resources (the base implementation is a no-op and does not acquire the lock itself; if you add locking, remember `self._lock` is non-reentrant) and `_describe_calibration(self) -> dict` if calibration metadata should appear in `GET /api/v1/sensors`.
+3. Register a class or factory callable in `DRIVERS` in `sensor_nexus/sensors/__init__.py`. `create_sensor` invokes it as `driver(cfg, bus_factory=bus_factory)`, and `SensorConfig` automatically validates `driver in DRIVERS`.
 4. Respect these project invariants:
    - Keep third-party hardware libraries such as `smbus2` out of module-level imports. Import them lazily inside a default bus factory, and support dependency injection (for example a `bus_factory` argument) so tests run on machines without `smbus2` or hardware.
    - Import `SensorConfig` only under `if TYPE_CHECKING:` inside `sensor_nexus/sensors/`. `sensor_nexus/config.py` imports `DRIVERS` from `sensor_nexus.sensors` at runtime, so a runtime import back to `SensorConfig` creates a circular import.
    - Remember that both `_read_values` and `_describe_hardware` are called with `self._lock` held.
-5. Add unit tests using a fake bus and update `config.py` allowed-key sets and validation only if your config format introduces new keys.
+5. Add unit tests using a fake bus. Update allowed-key sets and validation in `config.py` only if your config format introduces new sensor-level keys (driver-specific settings can also live in the existing `options` dictionary).
 
 ## Project invariants worth knowing
 
-- `GET` serves only `/api/v1/...` routes; other GET paths return `404`.
-- Runtime dependencies stay stdlib-only (`pyproject.toml` has `dependencies = []`) aside from the lazily imported `smbus2` needed to talk to I2C hardware.
-- `Calibration.apply()` returns physical value keys only; `Sensor.read()` wraps them with metadata.
-- `DataLogger.start()` records immediately in its background thread and then sleeps for `interval_seconds`. `record_once()` serializes writes with `_write_lock`.
+- `GET` serves only `/api/v1/...` routes; other GET paths return `404`, and `POST`/`PUT`/`DELETE`/`PATCH` return `405`.
+- Apart from the lazily imported `smbus2` needed to talk to I2C hardware, runtime dependencies stay stdlib-only (`dependencies = []` in `pyproject.toml`).
+- In BME280 forced mode, `CTRL_HUM` is written before `CTRL_MEAS` on every cycle. On I/O errors the bus is closed and reopened for one retry, then `SensorError` is raised.
+- `Calibration.apply()` returns physical value keys only; `Sensor.read()` wraps them with `sensor`, `driver`, and `timestamp`.
+- `DataLogger.start()` records immediately in its background thread and then waits `interval_seconds`. `record_once()` serializes writes with `_write_lock`.
 - SIGTERM handling raises `KeyboardInterrupt` on the main thread so `serve_forever()` unwinds through `finally` cleanup (stopping the logger, closing the HTTP server, and closing sensors) instead of deadlocking on `server.shutdown()` from a signal handler.
 - Version numbers live in both `pyproject.toml` (`project.version`) and `sensor_nexus/__init__.py` (`__version__`) and must be updated together when releasing.
