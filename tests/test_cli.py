@@ -92,6 +92,68 @@ class CLITests(unittest.TestCase):
         fake_server.server_close.assert_called_once()
         self.assertTrue(bad.closed)
 
+    def test_spi_cli_options_configure_default_sensor(self) -> None:
+        import contextlib
+        import io
+
+        from unittest import mock
+
+        from sensor_nexus.cli import main
+
+        from tests.fake_smbus import StubSensor
+
+        stub = StubSensor("bme280", values={"temperature_c": 25.0})
+        fake_server = mock.MagicMock()
+        fake_server.server_address = ("127.0.0.1", 12346)
+        fake_server.serve_forever.return_value = None
+        argv = [
+            "sensor-nexus",
+            "--interface",
+            "spi",
+            "--bus",
+            "0",
+            "--chip-select",
+            "1",
+            "--max-speed-hz",
+            "2000000",
+            "--spi-mode",
+            "3",
+            "--port",
+            "0",
+        ]
+        with mock.patch("sys.argv", argv), mock.patch(
+            "sensor_nexus.cli.create_sensor", return_value=stub
+        ) as create_mock, mock.patch(
+            "sensor_nexus.cli.SensorNexusHTTPServer", return_value=fake_server
+        ), mock.patch("signal.signal"), contextlib.redirect_stderr(io.StringIO()):
+            main()
+
+        cfg_arg = create_mock.call_args[0][0]
+        self.assertEqual(cfg_arg.interface, "spi")
+        self.assertEqual(cfg_arg.bus, 0)
+        self.assertEqual(cfg_arg.chip_select, 1)
+        self.assertEqual(cfg_arg.max_speed_hz, 2_000_000)
+        self.assertEqual(cfg_arg.spi_mode, 3)
+        self.assertTrue(stub.closed)
+
+    def test_invalid_spi_cli_options_exit_with_config_error(self) -> None:
+        for extra in (
+            ["--interface", "spi", "--address", "0x77"],
+            ["--chip-select", "0"],
+            ["--interface", "spi", "--spi-mode", "2"],
+        ):
+            with self.subTest(extra=extra):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "sensor_nexus", *extra],
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Error: invalid configuration", proc.stderr)
+
     def test_lifecycle_startup_serves_and_stops_on_sigterm(self) -> None:
         proc = subprocess.Popen(
             [

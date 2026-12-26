@@ -12,6 +12,7 @@ dependencies = []
 
 [project.optional-dependencies]
 bme280 = ["smbus2>=0.4"]
+bme280-spi = ["spidev>=3.5"]
 dev = []
 
 [project.scripts]

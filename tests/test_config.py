@@ -146,5 +146,130 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(sc.calibration.temp_offset, 1.25)
 
 
+class SPIConfigTests(unittest.TestCase):
+    def _write_json(self, data) -> str:
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_spi_defaults_in_sensors_array(self) -> None:
+        path = self._write_json(
+            {
+                "sensors": [
+                    {"id": "spi_out", "driver": "bme280", "interface": "spi"},
+                    {"id": "i2c_in", "driver": "bme280"},
+                ]
+            }
+        )
+        cfg = load_config(config_path=path)
+        spi_s = cfg.sensors[0]
+        self.assertEqual(spi_s.interface, "spi")
+        self.assertEqual(spi_s.bus, 0)  # SPI bus defaults to 0, not I2C's 1
+        self.assertEqual(spi_s.chip_select, 0)
+        self.assertEqual(spi_s.max_speed_hz, 1_000_000)
+        self.assertEqual(spi_s.spi_mode, 0)
+
+        i2c_s = cfg.sensors[1]
+        self.assertEqual(i2c_s.interface, "i2c")
+        self.assertEqual(i2c_s.bus, 1)
+        self.assertEqual(i2c_s.address, 0x77)
+        self.assertIsNone(i2c_s.chip_select)
+        self.assertIsNone(i2c_s.max_speed_hz)
+        self.assertIsNone(i2c_s.spi_mode)
+
+    def test_spi_explicit_parameters_in_sensors_array(self) -> None:
+        path = self._write_json(
+            {
+                "sensors": [
+                    {
+                        "id": "spi1",
+                        "interface": "spi",
+                        "bus": 1,
+                        "chip_select": 2,
+                        "max_speed_hz": 5_000_000,
+                        "spi_mode": 3,
+                    }
+                ]
+            }
+        )
+        cfg = load_config(config_path=path)
+        s = cfg.sensors[0]
+        self.assertEqual(
+            (s.interface, s.bus, s.chip_select, s.max_speed_hz, s.spi_mode),
+            ("spi", 1, 2, 5_000_000, 3),
+        )
+
+    def test_spi_sensor_rejects_i2c_address_and_invalid_fields(self) -> None:
+        bad_entries = [
+            {"id": "a", "interface": "spi", "address": "0x77"},
+            {"id": "a", "interface": "spi", "chip_select": -1},
+            {"id": "a", "interface": "spi", "chip_select": 256},
+            {"id": "a", "interface": "spi", "chip_select": True},
+            {"id": "a", "interface": "spi", "max_speed_hz": 0},
+            {"id": "a", "interface": "spi", "max_speed_hz": 10_000_001},
+            {"id": "a", "interface": "spi", "spi_mode": 1},
+            {"id": "a", "interface": "spi", "spi_mode": 2},
+            {"id": "a", "interface": "spi", "spi_mode": True},
+            {"id": "a", "interface": "spi", "chipSelect": 0},  # typo caught
+            {"id": "a", "interface": "uart"},
+            {"id": "a", "interface": True},
+            {"id": "a", "interface": "i2c", "chip_select": 0},
+            {"id": "a", "interface": "i2c", "max_speed_hz": 1_000_000},
+            {"id": "a", "interface": "i2c", "spi_mode": 0},
+        ]
+        for entry in bad_entries:
+            with self.subTest(entry=entry):
+                path = self._write_json({"sensors": [entry]})
+                with self.assertRaises(ValueError):
+                    load_config(config_path=path)
+
+    def test_cli_overrides_for_implicit_spi_sensor(self) -> None:
+        cfg = load_config(
+            interface="spi",
+            bus=0,
+            chip_select=1,
+            max_speed_hz=500_000,
+            spi_mode=3,
+        )
+        s = cfg.sensors[0]
+        self.assertEqual(s.interface, "spi")
+        self.assertEqual(
+            (s.bus, s.chip_select, s.max_speed_hz, s.spi_mode),
+            (0, 1, 500_000, 3),
+        )
+
+        # Default SPI bus/chip-select when only --interface spi is given.
+        s2 = load_config(interface="spi").sensors[0]
+        self.assertEqual((s2.interface, s2.bus, s2.chip_select), ("spi", 0, 0))
+
+    def test_invalid_implicit_spi_cli_combinations(self) -> None:
+        bad_kwargs = [
+            {"interface": "spi", "address": 0x77},
+            {"chip_select": 0},  # chip_select without interface="spi"
+            {"max_speed_hz": 1_000_000},
+            {"spi_mode": 0},
+            {"interface": "i2c", "chip_select": 1},
+            {"interface": "spi", "spi_mode": 2},
+        ]
+        for kwargs in bad_kwargs:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    load_config(**kwargs)
+
+    def test_interface_and_spi_cli_flags_conflict_with_sensors_list(self) -> None:
+        path = self._write_json({"sensors": [{"id": "a", "interface": "spi"}]})
+        for kwargs in (
+            {"interface": "spi"},
+            {"chip_select": 0},
+            {"max_speed_hz": 1_000_000},
+            {"spi_mode": 0},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    load_config(config_path=path, **kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()

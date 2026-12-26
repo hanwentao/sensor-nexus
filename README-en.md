@@ -2,15 +2,15 @@
 
 [中文](README.md) | English
 
-A lightweight HTTP API service for sensors on Raspberry Pi and other Linux devices. It is built with the **Python standard-library HTTP server + `smbus2`**, requires no web framework or virtual environment, requires Python 3.10 or newer, and runs directly with the system Python on Raspberry Pi OS. Apart from `smbus2` (needed to talk to I2C hardware), runtime code uses only the Python standard library (`dependencies = []` in `pyproject.toml`), and `smbus2` is imported lazily when a BME280 bus is first opened.
+A lightweight HTTP API service for sensors on Raspberry Pi and other Linux devices. It is built with the **Python standard-library HTTP server + `smbus2` (I2C) / `spidev` (SPI)**, requires no web framework or virtual environment, requires Python 3.10 or newer, and runs directly with the system Python on Raspberry Pi OS. Apart from `smbus2` / `spidev` (needed to talk to hardware buses), runtime code uses only the Python standard library (`dependencies = []` in `pyproject.toml`), and `smbus2` and `spidev` are imported lazily when a BME280 bus of that kind is first opened.
 
-Currently supported hardware is the **Bosch BME280** (temperature, barometric pressure, and relative humidity over I2C, `driver: "bme280"`). The driver verifies chip ID `0x60`, so BMP280 and other I2C devices are not accepted. The codebase is organized as a driver-plugin architecture so more sensors can be added later.
+Currently supported hardware is the **Bosch BME280** (temperature, barometric pressure, and relative humidity, `driver: "bme280"`), over **I2C or 4-wire SPI** selected per sensor with the `interface` field (`"i2c"` or `"spi"`, default `"i2c"`). The driver verifies chip ID `0x60`, so BMP280 and other devices are not accepted. The codebase is organized as a driver-plugin architecture so more sensors can be added later.
 
 ## Features
 
-- **BME280 driver**: performs an on-demand measurement in forced mode, checks chip ID `0x60`, and applies Bosch's floating-point compensation formulas with 2x temperature, 16x pressure, and 1x humidity oversampling and IIR filter coefficient 16. On I/O, runtime, or timeout errors it closes the bus, reopens it, and retries once before raising `SensorError`. Access is protected by locks for multi-threaded HTTP requests.
+- **BME280 driver (I2C / SPI)**: performs an on-demand measurement in forced mode, checks chip ID `0x60`, and applies Bosch's floating-point compensation formulas with 2x temperature, 16x pressure, and 1x humidity oversampling and IIR filter coefficient 16. SPI supports mode 0 and mode 3 up to 10 MHz; on open it performs one `CHIP_ID` dummy read first to switch a freshly powered BME280 from its default I2C interface to SPI, then reads and verifies the chip ID. On I/O, runtime, or timeout errors it closes the bus handle, reopens it, and retries once before raising `SensorError`. Access is protected by locks for multi-threaded HTTP requests.
 - **Calibration and environmental conversions**: temperature, pressure, and humidity offsets; Magnus-formula relative-humidity compensation for temperature offsets (water-vapor partial pressure held constant); and sea-level pressure (QNH) calculation from site altitude using the ISA formula.
-- **Multiple sensor instances**: configure several BME280 instances on different buses or I2C addresses, each with its own `id`, calibration parameters, `log_enabled` flag, and `options` dictionary.
+- **Multiple sensor instances**: configure several BME280 instances on different I2C buses/addresses, different SPI buses/chip-selects, or a mix of I2C and SPI, each with its own `id`, calibration parameters, `log_enabled` flag, and `options` dictionary.
 - **Web monitoring dashboard**: built-in browser UI at the root path `/` with prominent current readings and deltas, live trend curves (5-second updates by default, adjustable interval and window, pausable), and historical curves read from the JSONL log (preset ranges, custom start/end times, shape-preserving downsampling). Switchable Chinese/English language and light/dark theme (remembered locally). Pure vanilla HTML/CSS/Canvas with zero external scripts, fonts, or styles — works on an offline LAN.
 - **Unified JSON REST API**: versioned `/api/v1/...` routes served over HTTP/1.1 with `Content-Length` and `Content-Type: application/json; charset=utf-8`, plus CORS (`Access-Control-Allow-Origin: *`) and `Cache-Control: no-store` by default. Besides `/` (and `/style.css`, `/app.js`) serving the dashboard, other unmatched GET paths still return 404, and `POST`/`PUT`/`DELETE`/`PATCH` return 405.
 - **Periodic JSONL data logging**: a background thread appends readings as JSON Lines (JSONL) at a fixed interval and records an initial batch immediately on start. One sensor's read failure is reported to stderr (journald under systemd) and does not block other sensors from being written.
@@ -30,31 +30,49 @@ sensor-nexus/
 │   ├── web/                    # Offline static Web dashboard (index.html, style.css, app.js)
 │   └── sensors/
 │       ├── base.py             # Sensor ABC, SensorError, unified reading/status envelopes
-│       ├── bme280.py           # BME280 I2C driver and compensation math
+│       ├── bme280.py           # BME280 I2C/SPI driver and compensation math
 │       └── __init__.py         # Driver registry DRIVERS and create_sensor factory
 ├── deploy/
 │   ├── sensor-nexus.service    # systemd unit template
 │   └── install.sh              # Installer to run on the target Raspberry Pi
-├── tests/                      # Standard-library unittest suite with an in-memory fake SMBus
+├── tests/                      # Standard-library unittest suite with fake SMBus and SpiDev
 ├── config.example.json         # Example JSON configuration
 └── pyproject.toml              # Package metadata; requires Python >= 3.10
 ```
 
 ## Hardware and OS preparation (Raspberry Pi)
 
-### 1. Wiring (I2C, 3.3 V logic)
+### 1. Wiring (3.3 V logic)
+
+I2C and SPI use different pin functions on the chip; do not wire the same BME280 to both at once. Make sure signal levels are 3.3 V.
+
+#### I2C wiring
 
 | BME280 pin | Raspberry Pi physical pin | Notes |
 |---|---|---|
 | VCC / VIN | Pin 1 (3.3V) | If using a 5 V-tolerant breakout board with its own regulator, you may also connect Pin 2 (5V) according to that board's specifications |
 | GND | Pin 6 (GND) | Ground |
-| SDA | Pin 3 (GPIO2 / SDA1) | I2C data |
-| SCL | Pin 5 (GPIO3 / SCL1) | I2C clock |
+| SDA (SDI) | Pin 3 (GPIO2 / SDA1) | I2C data |
+| SCL (SCK) | Pin 5 (GPIO3 / SCL1) | I2C clock |
 | SDO | Open/high for `0x77`, GND for `0x76` | Selects the I2C slave address on most modules; check your breakout board's labeling |
+| CSB | Tie to VDDIO / 3.3V (often pulled up on the breakout) | Datasheet requires CSB high to select I2C |
 
-### 2. Enable I2C and install dependencies
+#### SPI wiring (4-wire SPI, SPI0 shown as example)
 
-On Raspberry Pi OS, run:
+| BME280 pin | Raspberry Pi physical pin | Notes |
+|---|---|---|
+| VCC / VIN | Pin 1 (3.3V) | 3.3V supply |
+| GND | Pin 6 (GND) | Ground |
+| SDI / SDA | Pin 19 (GPIO10 / SPI0_MOSI) | SPI host MOSI to sensor data input |
+| SDO | Pin 21 (GPIO9 / SPI0_MISO) | Sensor data output to host MISO; in SPI mode this is not the I2C address strap |
+| SCK / SCL | Pin 23 (GPIO11 / SPI0_SCLK) | SPI clock |
+| CSB | Pin 24 (GPIO8 / SPI0_CE0) or Pin 26 (GPIO7 / SPI0_CE1) | Active-low chip select, must be wired; CE0 corresponds to `chip_select: 0`, CE1 to `chip_select: 1` |
+
+> **Note:** Many inexpensive BME280 breakouts only break out 4 I2C pins (VCC, GND, SCL, SDA), or tie CSB high on the PCB without exposing CSB/SDO; those boards cannot be used over SPI. Use a breakout that explicitly supports SPI and exposes CSB and SDO, and follow its silkscreen/schematic for pin names.
+
+### 2. Enable buses and install dependencies
+
+For I2C on Raspberry Pi OS, run:
 
 ```bash
 sudo raspi-config          # Interface Options -> I2C -> Enable (then reboot if prompted)
@@ -63,23 +81,40 @@ sudo apt install -y python3-smbus2 i2c-tools
 i2cdetect -y 1             # Verify an address such as 76 or 77 appears on bus 1
 ```
 
-Always check the real bus and address on the target hardware rather than assuming `0x77`. If an address has no device attached, reads typically fail with `Errno 121 Remote I/O error`.
+Always check the real I2C bus and address on the target hardware rather than assuming `0x77`. If an address has no device attached, reads typically fail with `Errno 121 Remote I/O error`.
 
-Runtime code uses only the Python standard library except for `smbus2` (imported lazily when a BME280 bus is first opened). On Raspberry Pi OS, install it with apt as shown above. In environments where pip is used, the optional extra `pip install '.[bme280]'` installs `smbus2>=0.4`.
+For SPI on Raspberry Pi OS, run:
+
+```bash
+sudo raspi-config          # Interface Options -> SPI -> Enable (then reboot if prompted)
+sudo apt update
+sudo apt install -y python3-spidev
+ls -l /dev/spidev*         # Confirm device nodes such as /dev/spidev0.0 and /dev/spidev0.1 exist
+```
+
+SPI devices are not enumerated by `i2cdetect`; use `ls -l /dev/spidev*` to verify the device node exists, then start the service with the matching `bus` and `chip_select` and check readings (or enable `strict_startup` to fail fast).
+
+Runtime code uses only the Python standard library; `smbus2` (I2C) and `spidev` (SPI) are imported lazily when a BME280 bus of that interface is first opened. On Raspberry Pi OS, install them with apt as shown above. In environments where pip is used, the optional extras `pip install '.[bme280]'` installs `smbus2>=0.4` and `pip install '.[bme280-spi]'` installs `spidev>=3.5` (combine as `pip install '.[bme280,bme280-spi]'` for both).
 
 ### 3. Permissions for non-root execution
 
-By default the systemd unit runs as `root`. To run it as an unprivileged user, add that user to the `i2c` group and ensure `/dev/i2c-*` is owned by `root:i2c` with mode `0660`:
+By default the systemd unit runs as `root`. To run it as an unprivileged user, add that user to the group owning the relevant device nodes:
+
+- I2C: `/dev/i2c-*` is normally `root:i2c` (`0660`) -> user needs group `i2c`.
+- SPI: `/dev/spidev*` is normally `root:spi` (`0660`) -> user needs group `spi` (a different group from I2C's `i2c`).
 
 ```bash
-sudo usermod -aG i2c <user>
+sudo usermod -aG i2c <user>       # I2C only
+sudo usermod -aG spi <user>       # SPI only
+# or both if you use both interfaces:
+sudo usermod -aG i2c,spi <user>
 ```
 
-The user must re-login (or the service must be restarted with the supplementary group configured in systemd) for group membership to apply. See the later section “Running as a non-root user” for the systemd settings.
+Check actual ownership with `ls -l /dev/i2c-* /dev/spidev*`. The user must re-login (or the service must be restarted with the supplementary group configured in systemd) for group membership to apply. See the later section “Running as a non-root user” for the systemd settings.
 
 ## Quick start
 
-Run these commands from the repository root. No installation step is needed for development or manual runs — start with `python3 -m sensor_nexus` (Python 3.10 or newer required), but `smbus2` must be installed to communicate with real hardware.
+Run these commands from the repository root. No installation step is needed for development or manual runs — start with `python3 -m sensor_nexus` (Python 3.10 or newer required), but the matching bus library (`smbus2` for I2C, `spidev` for SPI) must be installed to communicate with real hardware.
 
 ### 1. Run with defaults
 
@@ -109,6 +144,14 @@ python3 -m sensor_nexus \
   --temp-offset 0.5 --pressure-offset -1.0 --humidity-offset 2.0 \
   --altitude 100.0 \
   --log-file /tmp/sensor-nexus-data.jsonl --log-interval 60
+```
+
+To run the implicit default sensor over SPI (for example SPI0 CE0, i.e. `/dev/spidev0.0`):
+
+```bash
+python3 -m sensor_nexus \
+  --interface spi --bus 0 --chip-select 0 \
+  --host 0.0.0.0 --port 8000
 ```
 
 To import a flat calibration JSON file instead of individual offset flags:
@@ -206,13 +249,64 @@ Logging startup behavior:
 |---|---|---|
 | `id` | string, required | Instance identifier matching `^[A-Za-z0-9_-]+$`; used in URLs and JSON output |
 | `driver` | string, `"bme280"` | Driver name; must be registered in `sensor_nexus.sensors.DRIVERS` (currently only `"bme280"`) |
-| `bus` | integer, `1` | I2C bus number, `>= 0` (e.g. `1` corresponds to `/dev/i2c-1`) |
-| `address` | string or integer, `"0x77"` | I2C address in range `0x03`–`0x77` as a hex string (`"0x76"`), decimal integer (`118`), or decimal string (`"118"`); booleans are rejected |
+| `interface` | string, `"i2c"` | Bus interface: `"i2c"` or `"spi"` (must be one of these two strings) |
+| `bus` | integer, `1` for I2C, `0` for SPI | Bus number `>= 0`: maps to `/dev/i2c-<bus>` for I2C and the bus part of `/dev/spidev<bus>.<chip_select>` for SPI. Defaults to `1` (I2C) or `0` (SPI) when omitted |
+| `address` | string or integer, `"0x77"` | I2C slave address in range `0x03`–`0x77` as a hex string (`"0x76"`), decimal integer (`118`), or decimal string (`"118"`); booleans are rejected. **I2C only**: specifying `address` on a `interface: "spi"` JSON entry is rejected |
+| `chip_select` | integer, `0` for SPI | SPI chip-select (device) number in range `0`–`255` — the `<chip_select>` in `/dev/spidev<bus>.<chip_select>` (CE0 -> `0`, CE1 -> `1`). **Only settable with `interface: "spi"`** |
+| `max_speed_hz` | integer, `1000000` | SPI clock in Hz, range `1`–`10000000` (BME280 maximum SPI clock is 10 MHz). **Only settable with `interface: "spi"`** |
+| `spi_mode` | integer, `0` | SPI mode: `0` (CPOL=0, CPHA=0) or `3` (CPOL=1, CPHA=1); BME280 does not support modes 1/2. **Only settable with `interface: "spi"`** |
 | `log_enabled` | boolean, `true` | Whether this sensor is included in periodic writes to `logging.file`; HTTP endpoints still expose it when `false` |
 | `calibration` | object, defaults below | Per-instance calibration parameters |
-| `options` | object, `{}` | Optional free-form dictionary for driver extensions; must be a JSON object. The built-in `bme280` driver currently ignores it |
+| `options` | object, `{}` | Optional free-form dictionary for driver extensions; must be a JSON object. The built-in `bme280` driver currently ignores it (SPI settings use the dedicated fields above) |
 
-In `GET /api/v1/sensors`, hardware `address` is always reported as a lowercase two-digit hexadecimal string such as `"0x76"` or `"0x77"`, even if the configuration used a decimal integer.
+Additional rules:
+
+- `chip_select`, `max_speed_hz`, and `spi_mode` must be integers (booleans rejected) and are only accepted when `interface: "spi"`; providing any of them with `interface: "i2c"` raises `ValueError`. Conversely, SPI sensors have chip-select rather than an I2C address, so `address` is rejected on SPI `sensors` entries.
+- In `GET /api/v1/sensors`, I2C sensors report `"interface": "i2c"`, `"bus"`, and `"address"` as a lowercase two-digit hex string such as `"0x76"` (even if configured as a decimal integer). SPI sensors report `"interface": "spi"`, `"bus"`, `"chip_select"`, `"max_speed_hz"`, and `"spi_mode"`, without `"address"`.
+
+Single-sensor `interface: "spi"` configuration example (on SPI0 CE0, `/dev/spidev0.0`):
+
+```json
+{
+  "id": "bme280_spi",
+  "driver": "bme280",
+  "interface": "spi",
+  "bus": 0,
+  "chip_select": 0,
+  "max_speed_hz": 1000000,
+  "spi_mode": 0,
+  "log_enabled": true,
+  "calibration": {
+    "enabled": true,
+    "altitude_m": 100.0
+  }
+}
+```
+
+You can also mix I2C and SPI BME280s in one `sensors` array (for example one on I2C address `0x77` and one on SPI0 CE1):
+
+```json
+{
+  "sensors": [
+    {
+      "id": "indoor_i2c",
+      "driver": "bme280",
+      "interface": "i2c",
+      "bus": 1,
+      "address": "0x77"
+    },
+    {
+      "id": "outdoor_spi",
+      "driver": "bme280",
+      "interface": "spi",
+      "bus": 0,
+      "chip_select": 1,
+      "spi_mode": 0,
+      "max_speed_hz": 1000000
+    }
+  ]
+}
+```
 
 ### `calibration` fields
 
@@ -234,11 +328,12 @@ All returned `values` numbers are rounded to two decimal places. Humidity from r
 Overall precedence for corresponding settings is: **explicit CLI arguments > configuration file > built-in defaults**.
 
 - **General overrides:** `--host`, `--port`, and `--log-interval` override their config-file counterparts when explicitly provided. `--log-file` overrides `logging.file` when explicitly given; when omitted, the config file's `logging.file` (including `null`) is kept, and `log_file` from a calibration file is used as a fallback only if there is still no logging path. `--strict-startup` can force `strict_startup` to `true`, but there is no CLI flag to force a config-file `strict_startup: true` back to `false`.
-- **Implicit default sensor:** when the configuration has no `sensors` array (including no `--config`, a regular config without `sensors`, or a flat calibration document), a single default BME280 sensor is created (`id: "bme280"`, `bus: 1`, `address: "0x77"`). The following single-sensor CLI options apply to it:
-  - `--sensor-id`, `--bus`, `--address`
+- **Implicit default sensor:** when the configuration has no `sensors` array (including no `--config`, a regular config without `sensors`, or a flat calibration document), a single default BME280 sensor is created (`id: "bme280"`, `interface: "i2c"`, `bus: 1`, `address: "0x77"`). The following single-sensor CLI options apply to it:
+  - `--sensor-id`, `--bus`, `--address`, `--interface`, `--chip-select`, `--max-speed-hz`, `--spi-mode`
   - `--calibration-file` (imports a flat calibration JSON file)
   - `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, `--no-calibration`
-- **Explicit `sensors` array conflicts:** if the configuration file contains `sensors`, passing `--sensor-id`, `--bus`, `--address`, `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, or `--no-calibration` is rejected (`load_config` raises `ValueError`, and the CLI exits with an error) to avoid silently modifying multiple sensor instances. Put these settings in each sensor's JSON entry instead.
+- **SPI constraints for the implicit sensor:** with `--interface spi`, `bus` defaults to `0`, `chip_select` defaults to `0`, `max_speed_hz` to `1000000`, and `spi_mode` to `0`. `--interface spi` and `--address` are mutually exclusive (`ValueError`); `--chip-select`, `--max-speed-hz`, and `--spi-mode` cannot be used for I2C (i.e. only together with `--interface spi`). For the implicit default sensor `interface` is only set via the `--interface` CLI flag — a top-level `"interface"` key in a JSON config file is not mapped to the implicit sensor (use a `sensors` array to configure `interface` in JSON).
+- **Explicit `sensors` array conflicts:** if the configuration file contains `sensors`, passing `--sensor-id`, `--bus`, `--address`, `--interface`, `--chip-select`, `--max-speed-hz`, `--spi-mode`, `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, or `--no-calibration` is rejected (`load_config` raises `ValueError`, and the CLI exits with an error) to avoid silently modifying multiple sensor instances. Put these settings in each sensor's JSON entry instead.
 - **Special case for `--calibration-file`:** it imports a flat calibration file into the implicit default sensor and may contain calibration keys plus `log_file` / `log_interval_seconds`; any other keys are rejected. Combining it with a config file that defines `sensors` does **not** trigger the conflict above, but its calibration keys are not applied to the instances in `sensors` (configure `calibration` on each multi-sensor entry instead); only `log_file` / `log_interval_seconds` still act as logging fallbacks with the precedence described above. Also, combining a flat-calibration `--config` with `--calibration-file` is rejected.
 - **No implicit calibration loading:** the program never reads calibration JSON from the home directory or any default location automatically; it must be specified explicitly via `--config`, `--calibration-file`, or calibration CLI flags.
 - **Flat calibration JSON via `--config`:** a JSON document is treated as flat calibration when it has no `sensors` key and contains at least one calibration key or `log_file` / `log_interval_seconds`. Its calibration keys map to the default sensor and its `log_file` / `log_interval_seconds` map to logging configuration. Such a document cannot contain any other top-level keys (including `server` or `logging` sections); use a standard structure with `sensors` for multi-sensor or full configurations.
@@ -253,8 +348,12 @@ Run `python3 -m sensor_nexus --help` for the canonical help output.
 | `--host HOST`, `--port PORT` | Override HTTP bind host and port (`0`–`65535`) |
 | `--strict-startup` | Force startup sensor checks to be fatal on read failure |
 | `--sensor-id ID` | `id` for the implicit default sensor (not for `sensors` configs) |
-| `--bus N` | I2C bus number for the implicit default sensor |
-| `--address ADDR` | I2C address for the implicit default sensor, hex (`0x76`) or decimal (`118`) |
+| `--bus N` | Bus number for the implicit default sensor (I2C bus or SPI bus; default `1` for I2C, `0` for SPI) |
+| `--address ADDR` | I2C address for the implicit default sensor, hex (`0x76`) or decimal (`118`); cannot be combined with `--interface spi` |
+| `--interface {i2c,spi}` | Bus interface for the implicit default sensor (default `i2c`; not for `sensors` configs) |
+| `--chip-select N` | SPI chip-select number for the implicit default sensor (default `0`, range `0`–`255`; requires `--interface spi`) |
+| `--max-speed-hz HZ` | SPI clock in Hz for the implicit default sensor (default `1000000`, range `1`–`10000000`; requires `--interface spi`) |
+| `--spi-mode MODE` | SPI mode for the implicit default sensor, `0` (default) or `3` (requires `--interface spi`) |
 | `--calibration-file PATH` | Import a flat calibration JSON file for the implicit default sensor |
 | `--temp-offset X`, `--pressure-offset X`, `--humidity-offset X` | Override calibration offsets (implicit default sensor) |
 | `--altitude METERS` | Set `altitude_m` (implicit default sensor) |
@@ -275,10 +374,13 @@ systemctl status sensor-nexus.service --no-pager -l
 
 Common startup errors and causes:
 
-- `Error: invalid configuration: ...` — invalid JSON syntax, unknown section keys, duplicate/invalid sensor IDs, out-of-range port or address, non-boolean flags, or conflicting single-sensor CLI overrides with a `sensors` array.
+- `Error: invalid configuration: ...` — invalid JSON syntax, unknown section keys, duplicate/invalid sensor IDs, out-of-range port or address, non-boolean flags, mixing I2C-only and SPI-only parameters (such as `address` on SPI or `spi_mode: 1`), or conflicting single-sensor CLI overrides with a `sensors` array.
 - `Error: cannot start data logger: [Errno 13] Permission denied: ...` — the configured `logging.file` cannot be opened for append by the service user. Fix directory/file ownership or point `logging.file` to a directory writable by that user; `strict_startup: false` does not bypass this check.
 - `Error: cannot bind HTTP server on ...: [Errno 98] Address already in use` — another process (for example an earlier service instance or a different web service) is already listening on that port. The installer intentionally does not kill processes on the port.
-- `Warning: sensor '...' not readable at startup: ...` — with `strict_startup: false`, startup continues; verify `i2cdetect -y <bus>` and check that `address` matches the populated address and that the module is a BME280 (chip ID `0x60`).
+- `Warning: sensor '...' not readable at startup: ...` — with `strict_startup: false`, startup continues. For I2C check `i2cdetect -y <bus>` and `address`; for SPI check `ls -l /dev/spidev*`, `bus`, `chip_select`, wiring (MOSI/MISO/SCK/CSB), and `spi_mode`. In both cases confirm the module is a BME280 (chip ID `0x60`).
+- `cannot open SPI device /dev/spidev... (check that SPI is enabled and user has access)` — SPI is not enabled in `raspi-config` (so `/dev/spidev*` is absent), the `bus`/`chip_select` device node does not exist, or the service user lacks permission (add it to the `spi` group).
+- `spidev is not installed; ...` or `smbus2 is not installed; ...` — the Python module for that bus is missing from the system Python. Install with `sudo apt install python3-spidev` or `sudo apt install python3-smbus2` respectively; in non-strict mode HTTP still starts (reads return `503`) and retries on later requests.
+- `unexpected chip ID ... on SPI bus ... chip select ...` — the SPI line returned an ID other than `0x60` (for example `0x58` is BMP280). Common causes: breakout ties CSB permanently high (no SPI support), swapped/wrong MOSI or MISO wiring, CSB not connected or wrong `chip_select`, mismatched SPI mode/speed, or a BMP280 module instead of BME280.
 
 ## HTTP API
 
@@ -388,6 +490,7 @@ Each array element has the following structure (status fields reflect the most r
       "available": true,
       "last_error": null,
       "last_read_at": "2026-01-01T12:00:00+00:00",
+      "interface": "i2c",
       "bus": 1,
       "address": "0x77",
       "calibration": {
@@ -402,6 +505,8 @@ Each array element has the following structure (status fields reflect the most r
   ]
 }
 ```
+
+For an SPI sensor the hardware fields are `"interface": "spi"`, `"bus": 0`, `"chip_select": 0`, `"max_speed_hz": 1000000`, and `"spi_mode": 0` (no `"address"`); the status and `calibration` fields are the same as above.
 
 Status semantics:
 
@@ -467,7 +572,7 @@ Open `http://<device-address>:<port>/` in a browser (startup stderr also prints 
 ### Current readings
 
 - Large, high-contrast value cards with units (temperature, humidity, pressure, plus sea-level pressure automatically when `altitude_m` is configured; numeric fields from other drivers also get cards automatically). Each card footer shows the delta from the previous successful reading.
-- Top strip includes the sensor selector (with multiple sensors, switching updates current readings, live curves, and history together, and each sensor’s live buffer is kept separately in page memory), hardware/logging summary, status dot, last-updated time, and next-update countdown.
+- Top strip includes the sensor selector (with multiple sensors, switching updates current readings, live curves, and history together, and each sensor’s live buffer is kept separately in page memory), hardware/logging summary (I2C shows address and `I²C <bus>`; SPI shows `SPI <bus>.<chip_select>`), status dot, last-updated time, and next-update countdown.
 - On a read failure or network outage an alert banner appears and the last known values stay visible (marked as last known / slightly dimmed) instead of flashing blanks. Status returns to online automatically once reads succeed.
 
 ### Live trend curves
@@ -535,7 +640,7 @@ sudo ./deploy/install.sh --start
 
 `install.sh` must run as root and behaves as follows:
 
-1. Checks that `python3` exists and that `import smbus2` succeeds; if `smbus2` is missing, it runs `apt-get update` and installs `python3-smbus2`.
+1. Checks that `python3` exists and that `import smbus2` succeeds; if `smbus2` is missing, it runs `apt-get update` and installs `python3-smbus2`. It also checks `spidev` (for SPI) and tries to apt-install `python3-spidev` when missing; if that package cannot be installed it only prints a warning without aborting, so I2C-only deployments are never broken.
 2. Installs `sensor_nexus/` into `/opt/sensor-nexus/` (replacing `/opt/sensor-nexus/sensor_nexus` and removing `__pycache__` directories) and copies `README.md` there if present.
 3. Creates `/etc/sensor-nexus/config.json` from `config.example.json` **only if it does not already exist**. The installer never overwrites or modifies an existing config file.
 4. Copies `deploy/sensor-nexus.service` to `/etc/systemd/system/sensor-nexus.service` (overwriting that unit file), runs `systemctl daemon-reload`, and enables `sensor-nexus.service` to start at boot. Drop-in overrides in `/etc/systemd/system/sensor-nexus.service.d/` are left intact.
@@ -571,7 +676,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now sensor-nexus
 ```
 
-Manual deployment also requires `python3-smbus2` to be installed for the system Python in advance.
+Manual deployment also requires `python3-smbus2` to be installed for the system Python in advance (plus `python3-spidev` and SPI enabled in `raspi-config` when using SPI).
 
 ### Default systemd unit behavior
 
@@ -589,11 +694,11 @@ Because `Restart=always` restarts on clean or unclean exits and `RestartSec=5` w
 
 Running as `root` avoids extra permission setup, but an unprivileged service account/user is also supported. Using a systemd drop-in avoids having your overrides overwritten when `install.sh` re-copies the unit file:
 
-1. Add the target user to the `i2c` group and verify `/dev/i2c-1` (or your configured bus device) is accessible to that group:
+1. Add the target user to the group(s) for the interface(s) you use (`i2c` for I2C, `spi` for SPI) and verify `/dev/i2c-1` or `/dev/spidev0.0` (your configured bus device) is accessible to that group:
 
    ```bash
-   sudo usermod -aG i2c <user>
-   ls -l /dev/i2c-*
+   sudo usermod -aG i2c,spi <user>   # add just one group if you only use one interface
+   ls -l /dev/i2c-* /dev/spidev*
    ```
 
 2. Create a drop-in with `sudo systemctl edit sensor-nexus.service`:
@@ -602,11 +707,11 @@ Running as `root` avoids extra permission setup, but an unprivileged service acc
    [Service]
    User=<user>
    Group=<user>
-   SupplementaryGroups=i2c
+   SupplementaryGroups=i2c spi
    ProtectHome=false
    ```
 
-   - `SupplementaryGroups=i2c` ensures access to `/dev/i2c-*` without requiring a login session.
+   - `SupplementaryGroups` ensures access to device nodes without requiring a login session: `i2c` for `/dev/i2c-*` and `spi` for `/dev/spidev*`. Keep only the group(s) for the interfaces you use.
    - `ProtectHome=false` is required if `logging.file` is under `/home/...`; with the default `ProtectHome=true`, systemd makes home directories inaccessible to the service even when filesystem permissions look correct.
 
 3. If `logging.file` is under `/var/log`, use a dedicated subdirectory owned by the service user rather than placing files directly in root-owned `/var/log` (example using `<user>`):
@@ -628,7 +733,7 @@ Running as `root` avoids extra permission setup, but an unprivileged service acc
 
 ## Local testing and development
 
-The test suite uses Python's built-in `unittest` and in-memory fake `SMBus` objects. It needs neither `smbus2` nor physical I2C hardware and runs in about 5 seconds because of subprocess and timeout tests.
+The test suite uses Python's built-in `unittest` and in-memory fake `SMBus` / `SpiDev` objects. It needs neither `smbus2`, `spidev`, nor physical I2C/SPI hardware, and runs in about 5–10 seconds because of subprocess and timeout tests.
 
 Run commands from the repository root (tests import `tests.fake_smbus` as a package):
 
@@ -649,7 +754,7 @@ python3 -m sensor_nexus --help
 python3 -m sensor_nexus --host 127.0.0.1 --port 0
 ```
 
-Coverage includes: BME280 register initialization order (`CTRL_HUM` before `CTRL_MEAS` on each forced-mode cycle), calibration register parsing and sign extension, Bosch reference compensation vectors (ADC `519888` → `25.08°C`), forced-mode timing and timeouts, I2C disconnect/reconnect retries, Magnus RH compensation and sea-level pressure formulas, multi-sensor config merging and CLI conflicts, JSONL appending and per-sensor error isolation, REST routes, status codes, and headers, Web static assets with strict CSP and `Content-Length` keep-alive, non-`/api/v1/` paths returning 404, chunked backward history reading, malformed line skipping, downsampling and truncation flags, zh/en i18n key consistency, and strict vs non-strict startup plus SIGTERM cleanup.
+Coverage includes: BME280 register initialization order (`CTRL_HUM` before `CTRL_MEAS` on each forced-mode cycle), calibration register parsing and sign extension, Bosch reference compensation vectors (ADC `519888` → `25.08°C`), forced-mode timing and timeouts, I2C disconnect/reconnect retries, SPI command-byte read/write bits and burst lengths (data immediately after command byte, no extra dummy byte), SPI dummy-read interface latching and chip-ID verification, SPI mode/speed/chip-select validation and reconnects, I2C vs SPI config mutual exclusions and CLI merge/conflict rules, Magnus RH compensation and sea-level pressure formulas, JSONL appending and per-sensor error isolation, REST routes, status codes, and headers, Web static assets with strict CSP and `Content-Length` keep-alive, non-`/api/v1/` paths returning 404, chunked backward history reading, malformed line skipping, downsampling and truncation flags, zh/en i18n key consistency, and strict vs non-strict startup plus SIGTERM cleanup.
 
 No pytest, linter, formatter, type checker, Makefile, or CI workflow is configured in this repository; use `unittest` directly.
 
@@ -660,9 +765,9 @@ No pytest, linter, formatter, type checker, Makefile, or CI workflow is configur
    - `_read_values(self) -> dict[str, float]` — perform a fresh measurement and return calibrated physical-value fields only (do **not** include `timestamp`; `Sensor.read()` wraps your dict as `{sensor, driver, timestamp, values}`). Apply calibration as appropriate for the driver.
    - `_describe_hardware(self) -> dict` — return static hardware metadata such as `bus` and `address`. This method is called while holding `self._lock` and **must not perform I/O** or reacquire the same non-reentrant lock.
    - Optionally override `close(self)` to release underlying resources (the base implementation is a no-op and does not acquire the lock itself; if you add locking, remember `self._lock` is non-reentrant) and `_describe_calibration(self) -> dict` if calibration metadata should appear in `GET /api/v1/sensors`.
-3. Register a class or factory callable in `DRIVERS` in `sensor_nexus/sensors/__init__.py`. `create_sensor` invokes it as `driver(cfg, bus_factory=bus_factory)`, and `SensorConfig` automatically validates `driver in DRIVERS`.
+3. Register a class or factory callable in `DRIVERS` in `sensor_nexus/sensors/__init__.py`. `create_sensor` invokes it as `driver(cfg, bus_factory=bus_factory, spi_factory=spi_factory)`, and `SensorConfig` automatically validates `driver in DRIVERS`.
 4. Respect these project invariants:
-   - Keep third-party hardware libraries such as `smbus2` out of module-level imports. Import them lazily inside a default bus factory, and support dependency injection (for example a `bus_factory` argument) so tests run on machines without `smbus2` or hardware.
+   - Keep third-party hardware libraries such as `smbus2` and `spidev` out of module-level imports. Import them lazily inside a default bus factory, and support dependency injection (for example `bus_factory` and `spi_factory` arguments) so tests run on machines without hardware libraries or hardware.
    - Import `SensorConfig` only under `if TYPE_CHECKING:` inside `sensor_nexus/sensors/`. `sensor_nexus/config.py` imports `DRIVERS` from `sensor_nexus.sensors` at runtime, so a runtime import back to `SensorConfig` creates a circular import.
    - Remember that both `_read_values` and `_describe_hardware` are called with `self._lock` held.
 5. Add unit tests using a fake bus. Update allowed-key sets and validation in `config.py` only if your config format introduces new sensor-level keys (driver-specific settings can also live in the existing `options` dictionary).
@@ -670,8 +775,9 @@ No pytest, linter, formatter, type checker, Makefile, or CI workflow is configur
 ## Project invariants worth knowing
 
 - Web dashboard lives at root `/` (static assets `/style.css`, `/app.js`) alongside `/api/v1/...` JSON routes; other unmatched GET paths return `404`, and `POST`/`PUT`/`DELETE`/`PATCH` return `405`.
-- Apart from the lazily imported `smbus2` needed to talk to I2C hardware, runtime dependencies stay stdlib-only (`dependencies = []` in `pyproject.toml`); the Web frontend is also pure HTML/CSS/JS with zero external scripts, styles, fonts, or chart CDNs.
-- In BME280 forced mode, `CTRL_HUM` is written before `CTRL_MEAS` on every cycle. On I/O errors the bus is closed and reopened for one retry, then `SensorError` is raised.
+- Apart from lazily imported `smbus2` (I2C) and `spidev` (SPI) used to talk to hardware buses, runtime dependencies stay stdlib-only (`dependencies = []` in `pyproject.toml`); the Web frontend is also pure HTML/CSS/JS with zero external scripts, styles, fonts, or chart CDNs.
+- In BME280 forced mode, `CTRL_HUM` is written before `CTRL_MEAS` on every cycle. On I/O errors the bus handle is closed and reopened for one retry, then `SensorError` is raised (identical for I2C and SPI).
+- BME280 SPI protocol essentials: register writes send `[reg & 0x7F, value]`; register reads do one `xfer2([reg | 0x80] + [0x00] * n)` with CS held low for the whole list and use `resp[1:]` (byte 0 is clocked during the command byte; there is **no** extra dummy byte after the command on BME280, unlike BMP3xx). CS goes high between separate `xfer2` calls. On SPI open, `mode`/`max_speed_hz`/`bits_per_word = 8` are set first, then a `CHIP_ID` dummy read switches the chip from power-on I2C mode to SPI before the real `CHIP_ID == 0x60` check.
 - `Calibration.apply()` returns physical value keys only; `Sensor.read()` wraps them with `sensor`, `driver`, and `timestamp`.
 - `DataLogger.start()` records immediately in its background thread and then waits `interval_seconds`. `record_once()` serializes writes with `_write_lock`.
 - SIGTERM handling raises `KeyboardInterrupt` on the main thread so `serve_forever()` unwinds through `finally` cleanup (stopping the logger, closing the HTTP server, and closing sensors) instead of deadlocking on `server.shutdown()` from a signal handler.

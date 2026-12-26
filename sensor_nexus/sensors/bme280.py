@@ -1,4 +1,4 @@
-"""Bosch BME280 temperature/humidity/pressure sensor over I2C."""
+"""Bosch BME280 temperature/humidity/pressure sensor over I2C or SPI."""
 
 from __future__ import annotations
 
@@ -31,6 +31,18 @@ CTRL_HUM_1X = 0x01
 # IIR filter coefficient 16 (filter=0b100 at bits 4..2)
 CONFIG_FILTER_16 = 0x04 << 2
 
+# Delay after triggering forced mode before polling STATUS: the chip takes a short
+# startup time (~0.3 ms observed) to assert STATUS.measuring. On fast buses like SPI
+# an immediate poll can read measuring=0 and mistake stale DATA registers for done.
+FORCED_STARTUP_DELAY_S = 0.002
+
+# BME280 SPI: RW bit 7 = 1 for read, 0 for write; mode 0 or 3; max SCL 10 MHz.
+BME280_SPI_READ_FLAG = 0x80
+BME280_SPI_WRITE_MASK = 0x7F
+BME280_SPI_MODES = (0, 3)
+BME280_SPI_MAX_SPEED_LIMIT_HZ = 10_000_000
+BME280_SPI_DEFAULT_MAX_SPEED_HZ = 1_000_000
+
 
 def _sign_extend(value: int, bits: int) -> int:
     sign_bit = 1 << (bits - 1)
@@ -48,39 +60,116 @@ def _default_bus_factory(bus_id: int):
     return smbus2.SMBus(bus_id)
 
 
+def _default_spi_factory(bus_id: int, chip_select: int):
+    try:
+        import spidev
+    except ImportError as exc:
+        raise RuntimeError(
+            "spidev is not installed; on Raspberry Pi OS run: "
+            "sudo apt install python3-spidev (or: pip install spidev)"
+        ) from exc
+    spi = spidev.SpiDev()
+    try:
+        spi.open(bus_id, chip_select)
+    except OSError as exc:
+        try:
+            spi.close()
+        except OSError:
+            pass
+        raise OSError(
+            exc.errno,
+            f"cannot open SPI device /dev/spidev{bus_id}.{chip_select} "
+            f"(check that SPI is enabled and user has access): {exc.strerror}",
+        ) from exc
+    return spi
+
+
 class BME280:
-    """Low-level thread-safe BME280 reader using forced-mode measurements."""
+    """Low-level thread-safe BME280 reader using forced-mode measurements.
+
+    Supports ``interface="i2c"`` (via ``smbus2`` and ``bus_factory(bus_id)``) and
+    ``interface="spi"`` (via ``spidev`` and ``spi_factory(bus_id, chip_select)``).
+    Both factories return an already-opened handle with a ``close()`` method.
+    """
 
     def __init__(
         self,
         bus_id: int = 1,
         address: int = 0x77,
         bus_factory: Callable[[int], Any] | None = None,
+        *,
+        interface: str = "i2c",
+        chip_select: int = 0,
+        max_speed_hz: int = BME280_SPI_DEFAULT_MAX_SPEED_HZ,
+        spi_mode: int = 0,
+        spi_factory: Callable[[int, int], Any] | None = None,
     ) -> None:
+        if interface not in ("i2c", "spi"):
+            raise ValueError(
+                f"unsupported BME280 interface {interface!r} (expected 'i2c' or 'spi')"
+            )
+        if (
+            isinstance(chip_select, bool)
+            or not isinstance(chip_select, int)
+            or not 0 <= chip_select <= 255
+        ):
+            raise ValueError(f"chip_select must be an integer between 0 and 255, got {chip_select!r}")
+        if (
+            isinstance(max_speed_hz, bool)
+            or not isinstance(max_speed_hz, int)
+            or not 1 <= max_speed_hz <= BME280_SPI_MAX_SPEED_LIMIT_HZ
+        ):
+            raise ValueError(
+                f"max_speed_hz must be between 1 and {BME280_SPI_MAX_SPEED_LIMIT_HZ}, "
+                f"got {max_speed_hz!r}"
+            )
+        if isinstance(spi_mode, bool) or not isinstance(spi_mode, int) or spi_mode not in BME280_SPI_MODES:
+            raise ValueError(f"spi_mode must be 0 or 3 for BME280, got {spi_mode!r}")
+
+        self.interface = interface
         self.bus_id = bus_id
         self.address = address
+        self.chip_select = chip_select
+        self.max_speed_hz = max_speed_hz
+        self.spi_mode = spi_mode
         self._bus_factory = bus_factory or _default_bus_factory
+        self._spi_factory = spi_factory or _default_spi_factory
         self._lock = threading.Lock()
         self._bus = None
         self._calib: dict[str, int] | None = None
 
     def _open(self) -> None:
         self._close()
-        bus = self._bus_factory(self.bus_id)
+        if self.interface == "spi":
+            bus = self._spi_factory(self.bus_id, self.chip_select)
+        else:
+            bus = self._bus_factory(self.bus_id)
         try:
-            chip_id = bus.read_byte_data(self.address, BME280_REG_CHIP_ID)
+            self._bus = bus
+            if self.interface == "spi":
+                bus.mode = self.spi_mode
+                bus.max_speed_hz = self.max_speed_hz
+                bus.bits_per_word = 8
+                # First SPI transaction switches a BME280 from its power-on default
+                # I2C interface to SPI; discard its result and read chip ID again.
+                self._read_block(BME280_REG_CHIP_ID, 1)
+            chip_id = self._read_byte(BME280_REG_CHIP_ID)
             if chip_id != BME280_CHIP_ID:
+                if self.interface == "spi":
+                    raise RuntimeError(
+                        f"unexpected chip ID 0x{chip_id:02x} on SPI bus {self.bus_id} "
+                        f"chip select {self.chip_select} (expected 0x{BME280_CHIP_ID:02x})"
+                    )
                 raise RuntimeError(
                     f"unexpected chip ID 0x{chip_id:02x} at bus {self.bus_id} "
                     f"address 0x{self.address:02x} (expected 0x{BME280_CHIP_ID:02x})"
                 )
-            self._bus = bus
             self._read_calibration()
             # Configure in sleep mode as required by the datasheet.
-            self._bus.write_byte_data(self.address, BME280_REG_CTRL_MEAS, CTRL_MEAS_SLEEP)
+            self._write_byte(BME280_REG_CTRL_MEAS, CTRL_MEAS_SLEEP)
             time.sleep(0.01)
-            self._bus.write_byte_data(self.address, BME280_REG_CTRL_HUM, CTRL_HUM_1X)
-            self._bus.write_byte_data(self.address, BME280_REG_CONFIG, CONFIG_FILTER_16)
+            self._write_byte(BME280_REG_CTRL_HUM, CTRL_HUM_1X)
+            self._write_byte(BME280_REG_CONFIG, CONFIG_FILTER_16)
         except Exception:
             try:
                 bus.close()
@@ -88,6 +177,36 @@ class BME280:
                 pass
             self._bus = None
             raise
+
+    def _read_block(self, register: int, length: int) -> list[int]:
+        assert self._bus is not None
+        if self.interface == "spi":
+            # xfer2 holds CS low for the whole list and raises CS between calls.
+            # The byte clocked in during the command byte is discarded; the next
+            # `length` bytes are register data (BME280 has no post-command dummy byte).
+            response = self._bus.xfer2(
+                [(register | BME280_SPI_READ_FLAG) & 0xFF] + [0x00] * length
+            )
+            if len(response) != length + 1:
+                raise OSError(
+                    f"unexpected SPI read response length {len(response)} "
+                    f"(expected {length + 1})"
+                )
+            return list(response[1:])
+        return self._bus.read_i2c_block_data(self.address, register, length)
+
+    def _read_byte(self, register: int) -> int:
+        if self.interface == "spi":
+            return self._read_block(register, 1)[0]
+        assert self._bus is not None
+        return self._bus.read_byte_data(self.address, register)
+
+    def _write_byte(self, register: int, value: int) -> None:
+        assert self._bus is not None
+        if self.interface == "spi":
+            self._bus.xfer2([register & BME280_SPI_WRITE_MASK, value & 0xFF])
+        else:
+            self._bus.write_byte_data(self.address, register, value)
 
     def _close(self) -> None:
         if self._bus is not None:
@@ -102,9 +221,8 @@ class BME280:
             self._close()
 
     def _read_calibration(self) -> None:
-        assert self._bus is not None
-        calib1 = self._bus.read_i2c_block_data(self.address, BME280_REG_CALIB_T_P, 26)
-        calib2 = self._bus.read_i2c_block_data(self.address, BME280_REG_CALIB_H, 7)
+        calib1 = self._read_block(BME280_REG_CALIB_T_P, 26)
+        calib2 = self._read_block(BME280_REG_CALIB_H, 7)
         self._calib = {
             "T1": struct.unpack_from("<H", bytes(calib1), 0)[0],
             "T2": struct.unpack_from("<h", bytes(calib1), 2)[0],
@@ -141,21 +259,21 @@ class BME280:
             raise SensorError(str(last_error))
 
     def _read_once(self) -> dict[str, float]:
-        assert self._bus is not None
         # In forced mode CTRL_HUM must be written before CTRL_MEAS on every cycle.
-        self._bus.write_byte_data(self.address, BME280_REG_CTRL_HUM, CTRL_HUM_1X)
-        self._bus.write_byte_data(self.address, BME280_REG_CTRL_MEAS, CTRL_MEAS_FORCED)
+        self._write_byte(BME280_REG_CTRL_HUM, CTRL_HUM_1X)
+        self._write_byte(BME280_REG_CTRL_MEAS, CTRL_MEAS_FORCED)
+        time.sleep(FORCED_STARTUP_DELAY_S)
 
         deadline = time.monotonic() + 0.2
         while True:
-            status = self._bus.read_byte_data(self.address, BME280_REG_STATUS)
+            status = self._read_byte(BME280_REG_STATUS)
             if not (status & 0x08):
                 break
             if time.monotonic() > deadline:
                 raise TimeoutError("BME280 measurement timed out")
             time.sleep(0.002)
 
-        data = self._bus.read_i2c_block_data(self.address, BME280_REG_DATA, 8)
+        data = self._read_block(BME280_REG_DATA, 8)
         adc_p = (data[0] << 12) | (data[1] << 4) | (data[2] >> 4)
         adc_t = (data[3] << 12) | (data[4] << 4) | (data[5] >> 4)
         adc_h = (data[6] << 8) | data[7]
@@ -218,20 +336,40 @@ class BME280Sensor(Sensor):
         config: SensorConfig,
         *,
         bus_factory: Callable[[int], Any] | None = None,
+        spi_factory: Callable[[int, int], Any] | None = None,
     ) -> None:
         super().__init__(config)
         self.calibration: Calibration = config.calibration
+        interface = getattr(config, "interface", "i2c")
         self._reader = BME280(
             bus_id=config.bus,
             address=config.address,
             bus_factory=bus_factory,
+            interface=interface,
+            chip_select=config.chip_select if config.chip_select is not None else 0,
+            max_speed_hz=(
+                config.max_speed_hz
+                if config.max_speed_hz is not None
+                else BME280_SPI_DEFAULT_MAX_SPEED_HZ
+            ),
+            spi_mode=config.spi_mode if config.spi_mode is not None else 0,
+            spi_factory=spi_factory,
         )
 
     def _read_values(self) -> dict[str, float]:
         return self.calibration.apply(self._reader.read_raw())
 
     def _describe_hardware(self) -> dict[str, Any]:
+        if self._reader.interface == "spi":
+            return {
+                "interface": "spi",
+                "bus": self._reader.bus_id,
+                "chip_select": self._reader.chip_select,
+                "max_speed_hz": self._reader.max_speed_hz,
+                "spi_mode": self._reader.spi_mode,
+            }
         return {
+            "interface": "i2c",
             "bus": self._reader.bus_id,
             "address": f"0x{self._reader.address:02x}",
         }

@@ -45,13 +45,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--bus",
         type=int,
         default=None,
-        help="I2C bus number for implicit default sensor (default: 1)",
+        help="bus number for implicit default sensor (I2C bus or SPI bus; default: 1 for I2C, 0 for SPI)",
     )
     parser.add_argument(
         "--address",
         type=parse_address,
         default=None,
-        help="I2C address for implicit default sensor, decimal or hex (default: 0x77)",
+        help="I2C address for implicit default sensor, decimal or hex (default: 0x77; I2C only)",
+    )
+    parser.add_argument(
+        "--interface",
+        choices=("i2c", "spi"),
+        default=None,
+        help="bus interface for implicit default sensor (default: i2c)",
+    )
+    parser.add_argument(
+        "--chip-select",
+        type=int,
+        default=None,
+        help="SPI chip-select number for implicit default sensor (default: 0; /dev/spidev<bus>.<chip_select>)",
+    )
+    parser.add_argument(
+        "--max-speed-hz",
+        type=int,
+        default=None,
+        help="SPI clock speed in Hz for implicit default sensor (default: 1000000, max 10000000)",
+    )
+    parser.add_argument(
+        "--spi-mode",
+        type=int,
+        default=None,
+        help="SPI mode for implicit default sensor: 0 (default) or 3",
     )
     parser.add_argument(
         "--calibration-file",
@@ -107,6 +131,10 @@ def _app_config_from_args(args: argparse.Namespace) -> AppConfig:
             sensor_id=args.sensor_id,
             bus=args.bus,
             address=args.address,
+            interface=args.interface,
+            chip_select=args.chip_select,
+            max_speed_hz=args.max_speed_hz,
+            spi_mode=args.spi_mode,
             temp_offset=args.temp_offset,
             pressure_offset=args.pressure_offset,
             humidity_offset=args.humidity_offset,

@@ -1242,8 +1242,13 @@
     if (info) {
       const parts = [];
       if (info.driver) parts.push(String(info.driver).toUpperCase());
-      if (info.address) parts.push(String(info.address));
-      if (typeof info.bus === "number") parts.push("I²C " + info.bus);
+      if (info.interface === "spi") {
+        const cs = typeof info.chip_select === "number" ? info.chip_select : 0;
+        parts.push("SPI " + String(info.bus) + "." + String(cs));
+      } else {
+        if (info.address) parts.push(String(info.address));
+        if (typeof info.bus === "number") parts.push("I²C " + info.bus);
+      }
       parts.push(info.log_enabled ? t("logEnabledYes") : t("logEnabledNo"));
       dom["sensor-meta"].textContent = parts.join(" · ");
     } else if (state.activeSensor) {

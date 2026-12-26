@@ -37,14 +37,35 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+APT_UPDATED=0
+apt_update_once() {
+  if [[ "$APT_UPDATED" -eq 0 ]]; then
+    apt-get update
+    APT_UPDATED=1
+  fi
+}
+
 if ! python3 -c "import smbus2" >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
     echo "smbus2 not found; installing python3-smbus2 via apt..."
-    apt-get update
+    apt_update_once
     apt-get install -y python3-smbus2
   else
-    echo "Error: Python module 'smbus2' is required but not installed." >&2
+    echo "Error: Python module 'smbus2' is required for I2C sensors but not installed." >&2
     exit 1
+  fi
+fi
+
+# spidev is only needed for SPI sensors (interface: "spi"); do not fail I2C-only installs.
+if ! python3 -c "import spidev" >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "spidev not found; installing python3-spidev via apt (used for SPI sensors)..."
+    apt_update_once
+    if ! apt-get install -y python3-spidev; then
+      echo "WARNING: could not install python3-spidev via apt; install it (apt or pip) if using SPI sensors." >&2
+    fi
+  else
+    echo "NOTE: Python module 'spidev' is not installed; it is only required for SPI sensors." >&2
   fi
 fi
 

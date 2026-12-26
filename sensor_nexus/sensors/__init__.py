@@ -7,13 +7,18 @@ from typing import Any, Callable
 from .base import Sensor, SensorError
 from .bme280 import BME280Sensor
 
-# Map driver name -> factory(callable)(SensorConfig, bus_factory=...) -> Sensor
+# Map driver name -> factory(callable)(SensorConfig, bus_factory=..., spi_factory=...) -> Sensor
 DRIVERS: dict[str, Callable[..., Sensor]] = {
     "bme280": BME280Sensor,
 }
 
 
-def create_sensor(cfg: Any, *, bus_factory: Callable[[int], Any] | None = None) -> Sensor:
+def create_sensor(
+    cfg: Any,
+    *,
+    bus_factory: Callable[[int], Any] | None = None,
+    spi_factory: Callable[[int, int], Any] | None = None,
+) -> Sensor:
     try:
         driver_cls = DRIVERS[cfg.driver]
     except KeyError as exc:
@@ -21,7 +26,7 @@ def create_sensor(cfg: Any, *, bus_factory: Callable[[int], Any] | None = None) 
         raise ValueError(
             f"unsupported sensor driver '{cfg.driver}' (supported: {supported})"
         ) from exc
-    return driver_cls(cfg, bus_factory=bus_factory)
+    return driver_cls(cfg, bus_factory=bus_factory, spi_factory=spi_factory)
 
 
 __all__ = ["DRIVERS", "Sensor", "SensorError", "create_sensor"]

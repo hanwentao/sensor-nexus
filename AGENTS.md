@@ -21,7 +21,7 @@ Run from repo root (`tests/*` import `tests.fake_smbus` as a package):
 
 ## Architecture & code invariants
 
-- Target Raspberry Pi OS hosts use system Python + apt `python3-smbus2` (no pip/venv assumed). Keep runtime `dependencies` stdlib-only. Keep `smbus2` import lazy inside `_default_bus_factory` (or injected via `bus_factory`); a top-level `import smbus2` breaks tests on hosts without `smbus2`.
+- Target Raspberry Pi OS hosts use system Python + apt `python3-smbus2` / `python3-spidev` (no pip/venv assumed). Keep runtime `dependencies` stdlib-only. Keep `smbus2` import lazy inside `_default_bus_factory` (or injected via `bus_factory`) and `spidev` lazy inside `_default_spi_factory` (or injected via `spi_factory`); top-level `import smbus2` or `import spidev` breaks tests on hosts without those packages.
 - Circular-import trap: `sensor_nexus/config.py` imports `DRIVERS` from `sensor_nexus.sensors` at runtime. Modules under `sensor_nexus/sensors/` must import `SensorConfig` only under `if TYPE_CHECKING:`.
 - New drivers: subclass `Sensor` (`_read_values`, `_describe_hardware`, optional `close`) and register in `sensors/__init__.py` `DRIVERS` (`SensorConfig` validates `driver in DRIVERS`). Both `_read_values` and `_describe_hardware` run under `self._lock`, so `_describe_hardware` must not perform I/O.
 - Result shape: `Calibration.apply()` returns physical value keys only (no `timestamp`); `Sensor.read()` wraps them in `{sensor, driver, timestamp, values}`.
@@ -30,21 +30,22 @@ Run from repo root (`tests/*` import `tests.fake_smbus` as a package):
 - Web frontend (`sensor_nexus/web/`) must stay offline-friendly vanilla HTML/CSS/JS with zero external/CDN URLs and no inline `<script>`/`style=` in HTML (strict CSP). Package data is declared in `pyproject.toml` (`[tool.setuptools.package-data]`) and copied by `deploy/install.sh`. All `data-i18n` keys must exist in both `zh` and `en` (`tests/test_web_ui.py` checks parity).
 - `GET /api/v1/history` reads only server-configured `logging.file` (`history.read_history`) — never accept a file path from query params. `history.py` scans backward in chunks, skips malformed lines, and LTTB-downsamples whole sample dicts so metric timestamps stay aligned.
 - Shutdown: `cli.py` SIGTERM handler raises `KeyboardInterrupt` so main-thread `serve_forever()` unwinds into `finally` cleanup. Calling `server.shutdown()` from a main-thread signal handler deadlocks.
-- BME280 forced mode: write `CTRL_HUM` before `CTRL_MEAS` on every cycle. I/O failures retry once after closing/reopening the bus, then raise `SensorError`.
+- BME280 forced mode: write `CTRL_HUM` before `CTRL_MEAS` on every cycle. I/O failures retry once after closing/reopening the bus handle, then raise `SensorError` (same for I2C and SPI).
+- BME280 bus selection: `driver: "bme280"` handles both `interface: "i2c"` (default) and `interface: "spi"`. `bus` defaults to `1` for I2C and `0` for SPI. SPI-only keys `chip_select` (0–255, default 0), `max_speed_hz` (1–10_000_000, default 1_000_000), `spi_mode` (0 or 3 only, default 0) are rejected for I2C; `address` is rejected on SPI JSON `sensors` entries. SPI protocol: read via one `xfer2([reg | 0x80] + [0x00]*n)` returning `resp[1:]` (BME280 has NO post-command dummy byte, unlike BMP3xx); write via `xfer2([reg & 0x7F, val])`. On SPI `_open`, set `mode`/`max_speed_hz`/`bits_per_word=8`, do a dummy `CHIP_ID` read to switch from power-on I2C mode to SPI, then verify `CHIP_ID == 0x60`. `create_sensor` passes both `bus_factory` and `spi_factory`.
 - `DataLogger.start()` records immediately in its background thread, then waits `interval_seconds`. Tests must expect that extra initial record (`record_once` itself is serialized by `_write_lock`).
 
 ## Config & deploy gotchas
 
 - `calibration.enabled: false` disables offsets only; `altitude_m` still emits `pressure_sea_level_hpa`.
 - Do not auto-load calibration JSON files implicitly. Flat calibration JSON works via `--calibration-file` or auto-detection in `--config`.
-- Single-sensor CLI flags (`--bus`, `--address`, `--sensor-id`, offset flags) conflict with a config file defining `sensors` and raise `ValueError`.
+- Single-sensor CLI flags (`--bus`, `--address`, `--sensor-id`, `--interface`, `--chip-select`, `--max-speed-hz`, `--spi-mode`, offset flags) conflict with a config file defining `sensors` and raise `ValueError`. For the implicit default sensor, `--interface spi` and `--address` conflict, and SPI-only flags require `--interface spi`.
 - Unknown keys in config sections are rejected (`_check_unknown_keys`), so adding config fields requires updating the allowed-key sets and validation in `config.py`. Sensor `id` must match `[A-Za-z0-9_-]+`.
 - Version lives in two places: `pyproject.toml` (`project.version`) and `sensor_nexus/__init__.py` (`__version__`); update both together.
 
 ## Deployment notes
 
-- `deploy/install.sh` runs on the target Pi as root: apt-installs `python3-smbus2` if missing, writes `/opt/sensor-nexus` and `/etc/sensor-nexus/config.json` (never overwrites existing config), enables systemd unit but only starts it with `--start`, and never kills processes occupying the port.
-- systemd unit defaults (`User=root`, `ProtectHome=true`) must be adjusted together for non-root runs: add `i2c` group/`SupplementaryGroups=i2c`, and disable/adjust `ProtectHome` if `logging.file` is under `/home/...`.
+- `deploy/install.sh` runs on the target Pi as root: apt-installs `python3-smbus2` if missing, also tries `python3-spidev` (warns without failing if unavailable so I2C-only installs work), writes `/opt/sensor-nexus` and `/etc/sensor-nexus/config.json` (never overwrites existing config), enables systemd unit but only starts it with `--start`, and never kills processes occupying the port.
+- systemd unit defaults (`User=root`, `ProtectHome=true`) must be adjusted together for non-root runs: add `i2c` group/`SupplementaryGroups=i2c` for `/dev/i2c-*` and/or `spi` group/`spi` in `SupplementaryGroups` for `/dev/spidev*`, and disable/adjust `ProtectHome` if `logging.file` is under `/home/...`. SPI also requires enabling SPI (`raspi-config` or `/boot/firmware/config.txt`) so `/dev/spidev*` exists; verify with `ls -l /dev/spidev*` (SPI cannot be probed with `i2cdetect`).
 - Check actual I2C wiring/address on the target (`i2cdetect -y 1`) rather than assuming defaults: BME280 modules may be strapped to `0x76` or `0x77`; probing an unpopulated address fails with `Errno 121 Remote I/O error`. During tests, avoid port conflicts with any existing service and write logs to temp paths.
 
 ## Docs
