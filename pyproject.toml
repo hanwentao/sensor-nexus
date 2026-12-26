@@ -19,3 +19,6 @@ sensor-nexus = "sensor_nexus.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["sensor_nexus*"]
+
+[tool.setuptools.package-data]
+sensor_nexus = ["web/*.html", "web/*.css", "web/*.js"]

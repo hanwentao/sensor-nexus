@@ -11,7 +11,8 @@ Currently supported hardware is the **Bosch BME280** (temperature, barometric pr
 - **BME280 driver**: performs an on-demand measurement in forced mode, checks chip ID `0x60`, and applies Bosch's floating-point compensation formulas with 2x temperature, 16x pressure, and 1x humidity oversampling and IIR filter coefficient 16. On I/O, runtime, or timeout errors it closes the bus, reopens it, and retries once before raising `SensorError`. Access is protected by locks for multi-threaded HTTP requests.
 - **Calibration and environmental conversions**: temperature, pressure, and humidity offsets; Magnus-formula relative-humidity compensation for temperature offsets (water-vapor partial pressure held constant); and sea-level pressure (QNH) calculation from site altitude using the ISA formula.
 - **Multiple sensor instances**: configure several BME280 instances on different buses or I2C addresses, each with its own `id`, calibration parameters, `log_enabled` flag, and `options` dictionary.
-- **Unified JSON REST API**: versioned `/api/v1/...` routes served over HTTP/1.1 with `Content-Length` and `Content-Type: application/json; charset=utf-8`, plus CORS (`Access-Control-Allow-Origin: *`) and `Cache-Control: no-store` by default. Unmatched GET paths return 404, and `POST`/`PUT`/`DELETE`/`PATCH` return 405.
+- **Web monitoring dashboard**: built-in browser UI at the root path `/` with prominent current readings and deltas, live trend curves (5-second updates by default, adjustable interval and window, pausable), and historical curves read from the JSONL log (preset ranges, custom start/end times, shape-preserving downsampling). Switchable Chinese/English language and light/dark theme (remembered locally). Pure vanilla HTML/CSS/Canvas with zero external scripts, fonts, or styles — works on an offline LAN.
+- **Unified JSON REST API**: versioned `/api/v1/...` routes served over HTTP/1.1 with `Content-Length` and `Content-Type: application/json; charset=utf-8`, plus CORS (`Access-Control-Allow-Origin: *`) and `Cache-Control: no-store` by default. Besides `/` (and `/style.css`, `/app.js`) serving the dashboard, other unmatched GET paths still return 404, and `POST`/`PUT`/`DELETE`/`PATCH` return 405.
 - **Periodic JSONL data logging**: a background thread appends readings as JSON Lines (JSONL) at a fixed interval and records an initial batch immediately on start. One sensor's read failure is reported to stderr (journald under systemd) and does not block other sensors from being written.
 - **Flexible execution and calibration import**: run directly from a source checkout without installing, or deploy with the provided systemd unit template and installation script. Flat calibration JSON files can be imported through `--config` or `--calibration-file`.
 
@@ -23,8 +24,10 @@ sensor-nexus/
 │   ├── cli.py                  # CLI arguments, startup checks, signal handling, graceful shutdown
 │   ├── config.py               # JSON config loading, CLI merging, validation, flat calibration import
 │   ├── calibration.py          # Offsets, Magnus humidity compensation, ISA sea-level pressure
-│   ├── http_server.py          # ThreadingHTTPServer and REST request handler
+│   ├── http_server.py          # ThreadingHTTPServer, REST handler, Web UI and history routes
 │   ├── datalogger.py           # Background periodic JSONL writer
+│   ├── history.py              # Backward chunked JSONL reader with LTTB downsampling
+│   ├── web/                    # Offline static Web dashboard (index.html, style.css, app.js)
 │   └── sensors/
 │       ├── base.py             # Sensor ABC, SensorError, unified reading/status envelopes
 │       ├── bme280.py           # BME280 I2C driver and compensation math
@@ -85,6 +88,8 @@ python3 -m sensor_nexus
 ```
 
 Defaults: HTTP `0.0.0.0:8000`, one BME280 with `id` `bme280` on I2C bus `1` at address `0x77`, `strict_startup` disabled, and file logging disabled.
+
+Open the Web dashboard in a browser at the root URL `http://<device-address>:8000/` (or `http://127.0.0.1:8000/` locally). To see historical curves, set `logging.file` in the config or pass `--log-file`.
 
 Check it from another terminal:
 
@@ -184,7 +189,7 @@ Under systemd with `Restart=always` and `RestartSec=5` (the defaults in this rep
 
 | Field | Type / default | Description |
 |---|---|---|
-| `file` | string or `null`, `null` | Path of the JSONL file to append to; `null` disables file logging. `~` is expanded and relative paths are resolved against the process working directory; absolute paths are recommended for services |
+| `file` | string or `null`, `null` | Path of the JSONL file to append to; `null` disables file logging (and makes Web historical curves unavailable). `~` is expanded and relative paths are resolved against the process working directory; absolute paths are recommended for services |
 | `interval_seconds` | number, `300` | Seconds between background log records; must be greater than `0` |
 
 Logging startup behavior:
@@ -277,14 +282,14 @@ Common startup errors and causes:
 
 ## HTTP API
 
-All endpoints return JSON with these common headers:
+All JSON endpoints return `application/json; charset=utf-8`; Web UI routes return HTML/CSS/JS. Every response carries these common headers:
 
-- `Content-Type: application/json; charset=utf-8`
-- `Content-Length: ...`
+- `Content-Length: ...` (enables HTTP/1.1 keep-alive connections)
 - `Cache-Control: no-store`
 - `Access-Control-Allow-Origin: *`
+- `X-Content-Type-Options: nosniff`
 
-The server uses HTTP/1.1 and `ThreadingHTTPServer`. The only API methods are `GET` and `OPTIONS`: query strings are ignored when routing, and trailing slashes on known paths are tolerated.
+The server uses HTTP/1.1 and `ThreadingHTTPServer`. The only API methods are `GET` and `OPTIONS`: query strings are ignored when routing (and parsed by endpoints that support them), and trailing slashes on known paths are tolerated.
 
 | Method | Path | Description | Status codes |
 |---|---|---|---|
@@ -292,8 +297,10 @@ The server uses HTTP/1.1 and `ThreadingHTTPServer`. The only API methods are `GE
 | `GET` | `/api/v1/sensors` | List configured sensors with hardware parameters, calibration, and last-known read status | `200` |
 | `GET` | `/api/v1/sensors/{id}` | Perform a fresh read of one sensor | `200`; `404` if `{id}` is unknown; `503` if reading fails |
 | `GET` | `/api/v1/readings` | Perform a fresh read of all configured sensors | `200` if all or some succeed (with failures in `errors`); `503` if all fail |
+| `GET` | `/api/v1/history` | Read historical JSONL records from the configured `logging.file` (time range, sensor filter, downsampling) | `200`; `400` for invalid parameters; `503` on log I/O errors |
+| `GET` | `/` | Web dashboard HTML page (static assets at `/style.css` and `/app.js`) | `200` (HTML/CSS/JS) |
 | `OPTIONS` | Any path | CORS preflight; returns `{}` with `Access-Control-Allow-Methods: GET, OPTIONS` | `200` |
-| `GET` | Unmatched paths | Not found | `404` |
+| `GET` | Unmatched paths (such as `/index.html`, `/favicon.ico`, `/unknown`) | Not found | `404` |
 | `POST`/`PUT`/`DELETE`/`PATCH` | Any path | Method not allowed; includes `Allow: GET, OPTIONS` | `405` |
 
 ### `GET /api/v1/health`
@@ -401,6 +408,89 @@ Status semantics:
 - `available` is `true` when there is no recorded error from the most recent read attempt.
 - `last_error` holds the latest exception message if the last read failed, otherwise `null`.
 - `last_read_at` is the timestamp of the last **successful** read; it remains at the previous successful timestamp after a failed read, or `null` if no read has succeeded yet.
+
+### `GET /api/v1/history`
+
+Reads historical records from the server-configured `logging.file` (a JSONL file). **The endpoint only ever reads `logging.file` from configuration and never accepts a file path from the client**, so it cannot be used to read arbitrary server files. When `logging.file` is not configured it returns `200` with `"enabled": false` and an empty `series` (not an error).
+
+Optional query parameters:
+
+| Parameter | Type / default | Description |
+|---|---|---|
+| `sensor` | string, no filter by default | Return only records for this sensor `id`; omit to return all sensors grouped by id |
+| `hours` | float, `24` | Relative window length in hours; must be `> 0` and `<= 8784` (366 days). Window end is `end` (or current time when omitted) |
+| `start` / `end` | ISO 8601 string or numeric epoch seconds, unset | Explicit inclusive bounds. An explicit `start` overrides `hours`; giving only `end` defaults `start` to 24 hours before `end`. `start > end` returns `400` |
+| `limit` | integer, `1200` | Maximum points per sensor, range `1`–`10000`. Larger series are downsampled with LTTB so physical metrics stay time-aligned and selected points are real samples |
+
+Tip: when passing ISO timestamps with timezone offsets in curl, URL-encode `+` as `%2B`, or use `Z` / epoch seconds to avoid escaping issues.
+
+Synthetic response example:
+
+```json
+{
+  "enabled": true,
+  "interval_seconds": 300.0,
+  "start": 1767265200.0,
+  "end": 1767268800.0,
+  "sensor": "bme280",
+  "limit": 1200,
+  "total_matched": 1,
+  "returned": 1,
+  "truncated": false,
+  "series": {
+    "bme280": [
+      {
+        "ts": 1767268800.0,
+        "values": {
+          "temperature_c": 25.0,
+          "humidity_percent": 50.0,
+          "pressure_hpa": 1013.25
+        }
+      }
+    ]
+  }
+}
+```
+
+- `ts` is epoch seconds (float, UTC) and `values` contains only finite numeric fields. Malformed JSON lines, records missing required fields, and `NaN`/`Infinity` values are safely skipped.
+- Scanning proceeds backward from the end of the file in chunks (at most 64 MiB or 200,000 matched raw records by default), so huge logs are never loaded into memory all at once. If a scan cap stops the scan before the full requested window is covered, the response reports `"truncated": true`.
+- If multiple lines share the same `ts` for one sensor, the later line in the file wins. Points in each `series` array are sorted by `ts` ascending.
+
+### `GET /` (Web dashboard)
+
+The root path `/` serves the dashboard HTML page directly (`text/html; charset=utf-8`), with static assets at `/style.css` and `/app.js`. The HTML response carries a strict `Content-Security-Policy` allowing only same-origin scripts/styles and same-origin fetches plus `data:` images, and disallowing inline scripts and inline styles. Outside `/`, `/style.css`, `/app.js`, and `/api/v1/...` endpoints, all other GET paths (including `/api/v1/ui`, `/index.html`, `/unknown`, `/api/v2/readings`) return `404`.
+
+## Web dashboard
+
+Open `http://<device-address>:<port>/` in a browser (startup stderr also prints `Web UI: http://.../`). The dashboard is served entirely by Sensor Nexus itself and **needs no internet access to CDNs, fonts, or chart libraries**, making it well suited to isolated LANs and Raspberry Pi deployments.
+
+### Current readings
+
+- Large, high-contrast value cards with units (temperature, humidity, pressure, plus sea-level pressure automatically when `altitude_m` is configured; numeric fields from other drivers also get cards automatically). Each card footer shows the delta from the previous successful reading.
+- Top strip includes the sensor selector (with multiple sensors, switching updates current readings, live curves, and history together, and each sensor’s live buffer is kept separately in page memory), hardware/logging summary, status dot, last-updated time, and next-update countdown.
+- On a read failure or network outage an alert banner appears and the last known values stay visible (marked as last known / slightly dimmed) instead of flashing blanks. Status returns to online automatically once reads succeed.
+
+### Live trend curves
+
+- **Updates every 5 seconds by default** by polling `/api/v1/readings` and accumulating samples in browser memory (nothing extra is written to disk).
+- **Adjustable interval**: dropdown presets of `1`, `2`, `5` (default), `10`, `15`, `30`, `60`, and `300` seconds, plus Pause/Resume and Refresh now (manual refresh also works while paused without resuming auto-refresh).
+- **Adjustable window**: 5m, 15m (default), 30m, 1h, 2h; metric chips toggle individual curves on or off.
+- Each physical metric is plotted in its own single-unit Y-axis panel (so °C, %RH, and hPa scales never flatten one another), showing latest, min, avg, and max. Supports mouse hover, touch scrubbing, and keyboard navigation (arrow keys / `Home` / `End` / `Esc`) for exact timestamp and value lookup. Long data gaps (outages) break the line instead of bridging with a straight line.
+- Polling pauses automatically when the browser tab is hidden (reducing I2C traffic and power use) and refreshes immediately when the tab becomes visible again.
+
+### Historical curves
+
+- Reads the server-configured `logging.file` JSONL log. The page shows the configured logging interval and matched vs returned point counts.
+- **Time ranges**: presets for 1 hour, 6 hours, 24 hours (default), 7 days, and 30 days, plus a Custom start/end picker with inline validation errors. Includes a manual Reload history button and an optional Auto-update toggle (piggybacks on live polls with a minimum gap guard).
+- LTTB downsampling and scan-cap truncation are indicated in the meta line when active.
+- If `logging.file` is unset, the history section shows a friendly explanation with config and CLI examples while live readings and live curves continue to work.
+
+### Chinese/English and light/dark themes
+
+- The `中文 | EN` switch translates every label, metric name, chart title, and tooltip. The theme button toggles between light and dark themes (native dropdowns, datetime pickers, and scrollbars follow `color-scheme` too).
+- On the first visit with no saved preference, language defaults to Chinese when the browser language starts with `zh` (English otherwise) and theme follows the system `prefers-color-scheme`.
+- Preferences are saved in `localStorage` (keys prefixed with `sensor-nexus.ui.`: language, theme, refresh interval, live window, history range, selected sensor) and restored on reload. If storage is unavailable, preferences simply apply to the current page session.
+- Text colors meet WCAG AA 4.5:1 contrast and animations respect `prefers-reduced-motion`.
 
 ## Data logging format (JSONL)
 
@@ -559,7 +649,7 @@ python3 -m sensor_nexus --help
 python3 -m sensor_nexus --host 127.0.0.1 --port 0
 ```
 
-Coverage includes: BME280 register initialization order (`CTRL_HUM` before `CTRL_MEAS` on each forced-mode cycle), calibration register parsing and sign extension, Bosch reference compensation vectors (ADC `519888` → `25.08°C`), forced-mode timing and timeouts, I2C disconnect/reconnect retries, Magnus RH compensation and sea-level pressure formulas, multi-sensor config merging and CLI conflicts, JSONL appending and per-sensor error isolation, REST routes, status codes, and headers, and strict vs non-strict startup plus SIGTERM cleanup.
+Coverage includes: BME280 register initialization order (`CTRL_HUM` before `CTRL_MEAS` on each forced-mode cycle), calibration register parsing and sign extension, Bosch reference compensation vectors (ADC `519888` → `25.08°C`), forced-mode timing and timeouts, I2C disconnect/reconnect retries, Magnus RH compensation and sea-level pressure formulas, multi-sensor config merging and CLI conflicts, JSONL appending and per-sensor error isolation, REST routes, status codes, and headers, Web static assets with strict CSP and `Content-Length` keep-alive, non-`/api/v1/` paths returning 404, chunked backward history reading, malformed line skipping, downsampling and truncation flags, zh/en i18n key consistency, and strict vs non-strict startup plus SIGTERM cleanup.
 
 No pytest, linter, formatter, type checker, Makefile, or CI workflow is configured in this repository; use `unittest` directly.
 
@@ -579,8 +669,8 @@ No pytest, linter, formatter, type checker, Makefile, or CI workflow is configur
 
 ## Project invariants worth knowing
 
-- `GET` serves only `/api/v1/...` routes; other GET paths return `404`, and `POST`/`PUT`/`DELETE`/`PATCH` return `405`.
-- Apart from the lazily imported `smbus2` needed to talk to I2C hardware, runtime dependencies stay stdlib-only (`dependencies = []` in `pyproject.toml`).
+- Web dashboard lives at root `/` (static assets `/style.css`, `/app.js`) alongside `/api/v1/...` JSON routes; other unmatched GET paths return `404`, and `POST`/`PUT`/`DELETE`/`PATCH` return `405`.
+- Apart from the lazily imported `smbus2` needed to talk to I2C hardware, runtime dependencies stay stdlib-only (`dependencies = []` in `pyproject.toml`); the Web frontend is also pure HTML/CSS/JS with zero external scripts, styles, fonts, or chart CDNs.
 - In BME280 forced mode, `CTRL_HUM` is written before `CTRL_MEAS` on every cycle. On I/O errors the bus is closed and reopened for one retry, then `SensorError` is raised.
 - `Calibration.apply()` returns physical value keys only; `Sensor.read()` wraps them with `sensor`, `driver`, and `timestamp`.
 - `DataLogger.start()` records immediately in its background thread and then waits `interval_seconds`. `record_once()` serializes writes with `_write_lock`.

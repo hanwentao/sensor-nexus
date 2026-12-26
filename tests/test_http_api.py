@@ -98,7 +98,8 @@ class HTTPServerTests(unittest.TestCase):
         self.assertEqual(len(body["errors"]), 1)
 
     def test_non_api_paths_not_found(self) -> None:
-        for path in ("/", "/unknown", "/api/v2/readings"):
+        # "/" serves the Web dashboard; other non-API paths remain 404.
+        for path in ("/unknown", "/api/v2/readings"):
             status, _, _ = self._request(self.server, path)
             self.assertEqual(status, 404)
 

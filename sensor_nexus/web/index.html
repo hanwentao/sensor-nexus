@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sensor Nexus · 环境监测仪表盘</title>
+  <meta name="description" content="Sensor Nexus environmental monitoring dashboard">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d9488'/%3E%3Cpath d='M6 20h4l3-10 4.5 14 3-7H26' fill='none' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M5 20h5l3-11 4.5 15 3-8H27" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-title">Sensor Nexus</h1>
+          <p class="brand-subtitle" data-i18n="appSubtitle">环境监测仪表盘</p>
+        </div>
+      </div>
+      <div class="topbar-controls">
+        <div class="segmented" role="group" aria-label="Language / 语言">
+          <button type="button" class="seg-btn" data-lang="zh" aria-pressed="true">中文</button>
+          <button type="button" class="seg-btn" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+        <button type="button" id="theme-toggle" class="btn btn-ghost" aria-label="切换主题">
+          <span id="theme-icon" class="icon-slot" aria-hidden="true"></span>
+          <span id="theme-label">浅色</span>
+        </button>
+      </div>
+    </header>
+
+    <section class="control-strip card" aria-label="Dashboard controls">
+      <div class="control-group">
+        <label for="sensor-select" class="control-label" data-i18n="sensorLabel">传感器</label>
+        <select id="sensor-select" class="input select-input"></select>
+      </div>
+      <div class="control-group">
+        <label for="refresh-select" class="control-label" data-i18n="refreshIntervalLabel">实时更新间隔</label>
+        <select id="refresh-select" class="input select-input"></select>
+      </div>
+      <div class="control-group control-buttons">
+        <button type="button" id="pause-btn" class="btn" aria-pressed="false">
+          <span id="pause-icon" class="icon-slot" aria-hidden="true"></span>
+          <span id="pause-label" data-i18n="pause">暂停</span>
+        </button>
+        <button type="button" id="refresh-now-btn" class="btn btn-primary">
+          <span id="refresh-now-icon" class="icon-slot" aria-hidden="true"></span>
+          <span data-i18n="refreshNow">立即刷新</span>
+        </button>
+      </div>
+      <div class="live-status-block" role="status" aria-live="polite">
+        <span id="live-dot" class="status-dot is-ok" aria-hidden="true"></span>
+        <div class="live-status-texts">
+          <div id="live-status-text" class="live-status-text">在线</div>
+          <div id="next-update-text" class="muted-small">下次更新 5.0s</div>
+        </div>
+      </div>
+    </section>
+
+    <main class="main-content">
+      <section class="section" aria-labelledby="current-heading">
+        <div class="section-head">
+          <div class="section-title-group">
+            <h2 id="current-heading" data-i18n="currentTitle">当前读数</h2>
+            <p id="sensor-meta" class="section-subtitle"></p>
+          </div>
+          <div class="updated-at">
+            <span class="muted-small" data-i18n="lastUpdateLabel">最后更新</span>
+            <strong id="last-update-value" class="mono-value">--</strong>
+          </div>
+        </div>
+        <div id="error-banner" class="alert alert-error" hidden role="alert"></div>
+        <div id="current-grid" class="current-grid"></div>
+      </section>
+
+      <section class="section card-section" aria-labelledby="live-heading">
+        <div class="section-head wrap-head">
+          <div class="section-title-group">
+            <h2 id="live-heading" data-i18n="liveTitle">实时变化曲线</h2>
+            <p id="live-subtitle" class="section-subtitle" data-i18n="liveSubtitle">按当前更新间隔轮询实时读数并绘制，悬停图表可查看数值</p>
+          </div>
+          <div class="section-controls">
+            <span class="control-inline-label" data-i18n="windowLabel">时间窗口</span>
+            <div id="live-window-group" class="segmented" role="group" aria-label="Live time window"></div>
+          </div>
+        </div>
+        <div id="live-metric-chips" class="metric-chips" role="group" aria-label="Live metrics"></div>
+        <div id="live-charts" class="charts-grid"></div>
+      </section>
+
+      <section class="section card-section" aria-labelledby="history-heading">
+        <div class="section-head wrap-head">
+          <div class="section-title-group">
+            <h2 id="history-heading" data-i18n="historyTitle">历史曲线</h2>
+            <p id="history-source" class="section-subtitle" data-i18n="historyLoading">正在读取日志历史…</p>
+          </div>
+          <div class="section-controls history-controls">
+            <div id="history-range-group" class="segmented" role="group" aria-label="History range"></div>
+            <button type="button" id="custom-range-btn" class="btn btn-sm" aria-expanded="false" aria-controls="custom-range-panel" data-i18n="customRange">自定义</button>
+            <button type="button" id="history-reload-btn" class="btn btn-sm">
+              <span id="history-reload-icon" class="icon-slot" aria-hidden="true"></span>
+              <span data-i18n="reloadHistory">刷新历史</span>
+            </button>
+            <label class="checkbox-label" for="history-auto-checkbox">
+              <input type="checkbox" id="history-auto-checkbox">
+              <span data-i18n="autoRefreshHistory">自动更新</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="custom-range-panel" class="custom-range-panel" hidden>
+          <label class="custom-range-field" for="range-start">
+            <span class="control-label" data-i18n="rangeStart">开始时间</span>
+            <input type="datetime-local" id="range-start" class="input" step="1">
+          </label>
+          <label class="custom-range-field" for="range-end">
+            <span class="control-label" data-i18n="rangeEnd">结束时间</span>
+            <input type="datetime-local" id="range-end" class="input" step="1">
+          </label>
+          <button type="button" id="apply-range-btn" class="btn btn-primary btn-sm" data-i18n="applyRange">应用</button>
+          <p id="range-error" class="field-error" role="alert" hidden></p>
+        </div>
+
+        <div id="history-metric-chips" class="metric-chips" role="group" aria-label="History metrics"></div>
+        <div id="history-meta" class="history-meta"></div>
+        <div id="history-error" class="alert alert-error" hidden role="alert"></div>
+
+        <div id="history-disabled" class="empty-state" hidden>
+          <div class="empty-icon" id="history-disabled-icon" aria-hidden="true"></div>
+          <h3 data-i18n="logDisabledTitle">未启用数据落盘，暂无历史日志可读</h3>
+          <p data-i18n="logDisabledDesc">历史曲线读取服务配置的 JSONL 落盘文件（logging.file）。实时读数与实时变化曲线不受影响。</p>
+          <div class="code-help">
+            <div class="code-help-label" data-i18n="logDisabledConfigHint">在配置文件 config.json 中设置：</div>
+            <pre class="code-block"><code>"logging": { "file": "/var/log/sensor-nexus/data.jsonl", "interval_seconds": 300 }</code></pre>
+            <div class="code-help-label" data-i18n="logDisabledCliHint">或启动时传入参数（并重启服务）：</div>
+            <pre class="code-block"><code>--log-file /var/log/sensor-nexus/data.jsonl --log-interval 60</code></pre>
+          </div>
+        </div>
+
+        <div id="history-empty" class="empty-state" hidden>
+          <div class="empty-icon" id="history-empty-icon" aria-hidden="true"></div>
+          <h3 data-i18n="historyEmptyTitle">所选时间范围内暂无历史记录</h3>
+          <p data-i18n="historyEmptyDesc">落盘后台线程按设定间隔写入日志，请稍后刷新或扩大时间范围。</p>
+        </div>
+
+        <div id="history-charts" class="charts-grid"></div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span id="footer-version">Sensor Nexus</span>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <span data-i18n="footerNote">纯本地离线渲染，不依赖外部网络资源</span>
+      <a href="/api/v1/health" target="_blank" rel="noopener" class="footer-link">/api/v1/health</a>
+    </footer>
+  </div>
+
+  <div id="sr-announcer" class="sr-only" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

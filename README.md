@@ -11,7 +11,8 @@
 - **BME280 驱动**：forced 模式按需实时测量、芯片 ID（`0x60`）校验、Bosch 官方浮点补偿公式，采用 2x 温度、16x 气压、1x 湿度过采样与 IIR 滤波系数 16。发生 I/O、运行时或超时异常时自动关闭总线、重新打开并重试一次，仍失败则抛出 `SensorError`；访问由互斥锁保护，支持多线程 HTTP 请求。
 - **校准与环境换算**：温度、气压、湿度偏移量；基于 Magnus 公式（保持水蒸气分压不变）的温度偏移湿度补偿；基于 ISA 公式按海拔换算海平面气压（QNH）。
 - **多传感器实例**：可同时配置多个 BME280（位于不同 I2C 总线或地址），每个实例有独立的 `id`、校准参数、`log_enabled` 开关和 `options` 字典。
-- **统一 JSON REST API**：提供 `/api/v1/...` 版本化路由，使用 HTTP/1.1 与 `Content-Length`，返回 `Content-Type: application/json; charset=utf-8`，默认开启 CORS（`Access-Control-Allow-Origin: *`）和 `Cache-Control: no-store`。未匹配的 GET 路径返回 404，`POST`/`PUT`/`DELETE`/`PATCH` 返回 405。
+- **Web 监控仪表盘**：内置浏览器界面（根路径 `/`），醒目展示当前读数与较上次变化，绘制实时变化曲线（默认每 5 秒更新、可调间隔与窗口、可暂停）和从 JSONL 日志读取的历史曲线（预设时段与自定义起止时间、保形抽稀）。支持中文/English 一键切换与浅色/深色主题（记忆选择），纯原生 HTML/CSS/Canvas 渲染，不加载任何外部脚本、字体或样式，离线局域网可用。
+- **统一 JSON REST API**：提供 `/api/v1/...` 版本化路由，使用 HTTP/1.1 与 `Content-Length`，返回 `Content-Type: application/json; charset=utf-8`，默认开启 CORS（`Access-Control-Allow-Origin: *`）和 `Cache-Control: no-store`。除根路径 `/`（及其静态资源 `/style.css`、`/app.js`）提供仪表盘外，其余未匹配的 GET 路径仍返回 404，`POST`/`PUT`/`DELETE`/`PATCH` 返回 405。
 - **定时 JSONL 落盘**：后台线程按固定间隔把读数追加为 JSON Lines（JSONL），启动后立即记录首轮。单个传感器读取失败只向 stderr（systemd 下进入 journald）记录错误，不影响其他传感器写入。
 - **灵活运行与配置导入**：支持免安装直接运行，也提供 systemd 单元模板和安装脚本；支持通过 `--config` 或 `--calibration-file` 导入扁平校准 JSON 文件。
 
@@ -23,8 +24,10 @@ sensor-nexus/
 │   ├── cli.py                  # CLI 参数、启动自检、信号处理与优雅退出
 │   ├── config.py               # JSON 配置加载、CLI 合并、参数校验与扁平校准导入
 │   ├── calibration.py          # 偏移量、Magnus 湿度温补与 ISA 海平面气压换算
-│   ├── http_server.py          # ThreadingHTTPServer 与 REST 请求处理器
+│   ├── http_server.py          # ThreadingHTTPServer、REST 处理器与 Web 界面/历史接口路由
 │   ├── datalogger.py           # 后台周期 JSONL 落盘器
+│   ├── history.py              # 从 JSONL 日志末尾分块倒序读取历史记录并做 LTTB 抽稀
+│   ├── web/                    # 离线静态 Web 仪表盘（index.html、style.css、app.js）
 │   └── sensors/
 │       ├── base.py             # Sensor 抽象基类、SensorError 与统一读数/状态封装
 │       ├── bme280.py           # BME280 I2C 驱动与补偿计算
@@ -86,7 +89,9 @@ python3 -m sensor_nexus
 
 默认参数：HTTP 监听 `0.0.0.0:8000`，配置一个 `id` 为 `bme280`、位于 I2C 总线 `1`、地址 `0x77` 的 BME280，`strict_startup` 关闭，文件落盘关闭。
 
-可在另一个终端验证：
+浏览器直接打开 Web 仪表盘根地址：`http://<设备地址>:8000/`（本机为 `http://127.0.0.1:8000/`）。如需查看历史曲线，请先在配置中设置 `logging.file` 或传入 `--log-file`。
+
+也可在另一个终端验证接口：
 
 ```bash
 curl -s http://127.0.0.1:8000/api/v1/health
@@ -184,7 +189,7 @@ python3 -m sensor_nexus --config config.json
 
 | 字段 | 类型 / 默认值 | 说明 |
 |---|---|---|
-| `file` | 字符串或 `null`，`null` | 要追加写入的 JSONL 文件路径；`null` 表示关闭落盘。支持展开 `~`，相对路径按进程当前工作目录解析；服务运行建议使用绝对路径 |
+| `file` | 字符串或 `null`，`null` | 要追加写入的 JSONL 文件路径；`null` 表示关闭落盘（Web 历史曲线也同时不可用）。支持展开 `~`，相对路径按进程当前工作目录解析；服务运行建议使用绝对路径 |
 | `interval_seconds` | 数值，`300` | 后台两次落盘之间的间隔秒数，必须大于 `0` |
 
 落盘启动行为：
@@ -277,12 +282,12 @@ systemctl status sensor-nexus.service --no-pager -l
 
 ## HTTP API
 
-所有端点都返回带有以下公共响应头的 JSON：
+所有 JSON 接口返回 `application/json; charset=utf-8`；Web 界面路由返回 HTML/CSS/JS。所有响应都带有以下公共响应头：
 
-- `Content-Type: application/json; charset=utf-8`
-- `Content-Length: ...`
+- `Content-Length: ...`（支持 HTTP/1.1 keep-alive 长连接）
 - `Cache-Control: no-store`
 - `Access-Control-Allow-Origin: *`
+- `X-Content-Type-Options: nosniff`
 
 服务基于 `ThreadingHTTPServer` 使用 HTTP/1.1。API 方法只有 `GET` 和 `OPTIONS`：路由匹配时忽略查询字符串，并容忍已知路径末尾多出的 `/`。
 
@@ -292,8 +297,10 @@ systemctl status sensor-nexus.service --no-pager -l
 | `GET` | `/api/v1/sensors` | 列出已配置传感器及其硬件参数、校准参数和最近一次读取状态 | `200` |
 | `GET` | `/api/v1/sensors/{id}` | 实时读取单个传感器 | `200`；`{id}` 未知为 `404`；读取失败为 `503` |
 | `GET` | `/api/v1/readings` | 实时读取全部已配置传感器 | 全部或部分成功为 `200`（失败项在 `errors` 中）；全部失败为 `503` |
+| `GET` | `/api/v1/history` | 从配置的 `logging.file` 读取历史 JSONL 记录（支持时间范围、传感器过滤与抽稀） | `200`；参数非法为 `400`；日志读取 I/O 错误为 `503` |
+| `GET` | `/` | Web 仪表盘页面 HTML（静态资源位于 `/style.css`、`/app.js`） | `200`（HTML/CSS/JS） |
 | `OPTIONS` | 任意路径 | CORS 预检，返回 `{}` 及 `Access-Control-Allow-Methods: GET, OPTIONS` | `200` |
-| `GET` | 未匹配路径 | 未找到路径 | `404` |
+| `GET` | 未匹配路径（如 `/index.html`、`/favicon.ico`、`/unknown`） | 未找到路径 | `404` |
 | `POST`/`PUT`/`DELETE`/`PATCH` | 任意路径 | 方法不允许，带 `Allow: GET, OPTIONS` 响应头 | `405` |
 
 ### `GET /api/v1/health`
@@ -401,6 +408,89 @@ systemctl status sensor-nexus.service --no-pager -l
 - `available` 在最近一次读取尝试未记录错误时为 `true`。
 - `last_error` 保存最近一次读取失败的异常信息；最近一次读取成功时为 `null`。
 - `last_read_at` 是最后一次**成功**读取的时间戳；读取失败后会保留上一次成功的时间戳，若从未成功过则为 `null`。
+
+### `GET /api/v1/history`
+
+从服务端配置的 `logging.file`（JSONL 文件）读取历史记录。**接口只读取配置文件中的 `logging.file`，从不接受客户端传入的文件路径**，因此不能通过该接口读取服务器上的任意文件。未配置 `logging.file` 时返回 `200` 和 `"enabled": false`（空 `series`），不是错误。
+
+支持的查询参数（全部可选）：
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `sensor` | 字符串，默认不过滤 | 只返回指定传感器 `id` 的记录；省略时按传感器分组返回全部传感器 |
+| `hours` | 浮点数，`24` | 相对时间窗口长度（小时），须 `> 0` 且 `<= 8784`（366 天）；窗口终点为 `end`（未指定时为当前时间） |
+| `start` / `end` | ISO 8601 字符串或 epoch 秒数浮点，无默认值 | 显式起止时间（闭区间）；`start` 显式给出时优先于 `hours`，只给 `end` 而未给 `hours` 和 `start` 时默认往前推 24 小时。`start > end` 返回 `400` |
+| `limit` | 整数，`1200` | 每个传感器返回的最大点数，范围 `1`–`10000`；超出时用 LTTB 算法按曲线形态抽稀，保持各物理量时间戳对齐且选取真实采样点 |
+
+提示：在 curl 中拼接带时区偏移的 ISO 时间字符串时，请对 `+` 做 URL 编码（`%2B`），或使用 `Z` 后缀与 epoch 秒数避免编码问题。
+
+合成响应示例：
+
+```json
+{
+  "enabled": true,
+  "interval_seconds": 300.0,
+  "start": 1767265200.0,
+  "end": 1767268800.0,
+  "sensor": "bme280",
+  "limit": 1200,
+  "total_matched": 1,
+  "returned": 1,
+  "truncated": false,
+  "series": {
+    "bme280": [
+      {
+        "ts": 1767268800.0,
+        "values": {
+          "temperature_c": 25.0,
+          "humidity_percent": 50.0,
+          "pressure_hpa": 1013.25
+        }
+      }
+    ]
+  }
+}
+```
+
+- `ts` 为 epoch 秒（浮点，UTC），`values` 只包含有限的数值字段；损坏的 JSON 行、缺少字段的行、`NaN`/`Infinity` 值都会被安全跳过。
+- 扫描从文件末尾按块向前进行（默认最多扫描 64 MiB 或 20 万条匹配原始记录），大日志文件无需整体读入内存；若因扫描上限而未覆盖完整请求窗口，返回 `"truncated": true`。
+- 同一传感器出现相同 `ts` 的多条记录时保留文件中靠后（较新写入）的一条；`series` 内各点按 `ts` 升序排列。
+
+### `GET /`（Web 仪表盘）
+
+根路径 `/` 直接返回单页仪表盘 HTML（`text/html; charset=utf-8`），静态资源位于 `/style.css` 与 `/app.js`。HTML 响应带严格的内容安全策略（`Content-Security-Policy`，仅允许同源脚本/样式与同源自请求、`data:` 图标，禁止内联脚本和内联样式）。除 `/`、`/style.css`、`/app.js` 这三个静态路径以及 `/api/v1/...` 接口外，其余 GET 路径（包括 `/api/v1/ui`、`/index.html`、`/unknown`、`/api/v2/readings`）一律返回 `404`。
+
+## Web 仪表盘
+
+浏览器访问 `http://<设备地址>:<端口>/` 即可打开（启动时 stderr 也会打印 `Web UI: http://.../`）。界面完全由服务端自身托管，**不需要外网访问 CDN、字体或图表库**，适合隔离的内网与树莓派环境。
+
+### 当前读数
+
+- 大号高对比数字与单位卡片（温度、湿度、气压，配置 `altitude_m` 后自动包含海平面气压；其他驱动数值字段也会自动生成卡片），卡片底部显示与上一次成功读数的差值。
+- 顶部显示传感器下拉框（多传感器时切换后当前读数、实时曲线、历史曲线同步切换；每个传感器的实时曲线在页面内存中各自独立保留）、硬件/落盘信息、在线状态灯、最后更新时间和下次更新倒计时。
+- 某次读取失败或网络中断时显示醒目的错误横幅，保留并标注“最后已知值”，不会把数字清空闪烁；传感器恢复后自动恢复在线状态。
+
+### 实时变化曲线
+
+- **默认每 5 秒更新一次**：通过 `/api/v1/readings` 轮询实时读数，在浏览器中累积成时间序列（仅保留在页面内存中，不写额外文件）。
+- **间隔可调**：下拉框支持 `1`、`2`、`5`（默认）、`10`、`15`、`30`、`60`、`300` 秒；提供“暂停/继续”按钮与“立即刷新”（暂停时手动刷新仍可读取一次而不恢复自动轮询）。
+- **时间窗口可调**：`5分`（5 分钟）、`15分`（默认）、`30分`、`1小时`、`2小时`；可通过指标胶囊按钮单独显示/隐藏某个物理量曲线。
+- 按指标拆分为独立 Y 轴的子图（避免 °C、%RH、hPa 量级差异压扁曲线），每张卡片显示当前值、最低/均值/最高；支持鼠标悬停、触屏滑动与键盘（方向键 / `Home` / `End` / `Esc`）查看精确时间与数值，断网或读数中断造成的长时间间隔不会用直线强行跨接连通。
+- 浏览器标签页切到后台时自动停止轮询（减少 I2C 占用与耗电），切回前台时立即刷新一次。
+
+### 历史曲线
+
+- 数据直接读取服务端配置的 `logging.file`（JSONL 落盘日志），落盘间隔即 `logging.interval_seconds`（页面会显示该间隔和命中/返回点数）。
+- **时间范围**：预设 `1 小时`、`6 小时`、`24 小时`（默认）、`7 天`、`30 天`，以及“自定义”起止时间选择器（含输入校验与行内错误提示）；支持“刷新历史”手动重读和“自动更新”开关（跟随实时轮询节奏并设最小间隔保护）。
+- 点数较多时后端用 LTTB 抽稀并给出提示；日志过大触发扫描上限时提示缩小时间范围。
+- 未设置 `logging.file` 时，历史区域显示清晰的引导说明和配置/命令行示例，实时读数与实时曲线照常可用。
+
+### 中英文与浅色/深色主题
+
+- 右上角 `中文 | EN` 切换界面所有文案、指标名称、图表标题与提示框语言；主题按钮在浅色、深色之间切换（深色下原生下拉框、日期选择框与滚动条也使用暗色样式）。
+- 首次访问（无本地存储偏好）时：语言按浏览器语言是否以 `zh` 开头自动选择中文或英文，主题按系统 `prefers-color-scheme` 选择深色或浅色。
+- 用户选择会保存在浏览器 `localStorage`（键前缀 `sensor-nexus.ui.`，含语言、主题、更新间隔、实时窗口、历史范围与选中传感器），刷新页面后保持；若浏览器禁用本地存储则自动退化为仅当前页面内生效。
+- 配色针对文字对比度设计（满足 WCAG AA 4.5:1 对比度），并遵循 `prefers-reduced-motion` 减少动画偏好。
 
 ## 数据落盘格式（JSONL）
 
@@ -559,7 +649,7 @@ python3 -m sensor_nexus --help
 python3 -m sensor_nexus --host 127.0.0.1 --port 0
 ```
 
-测试覆盖范围包括：BME280 寄存器初始化顺序（每个 forced 周期先写 `CTRL_HUM` 再写 `CTRL_MEAS`）、校准寄存器解析与符号扩展、Bosch 参考补偿向量（ADC `519888` → `25.08°C`）、forced 模式时序与超时、I2C 断线重连重试、Magnus 湿度补偿与海平面气压公式、多传感器配置合并与 CLI 冲突、JSONL 追加与单传感器异常隔离、REST 路由/状态码/响应头，以及严格/非严格启动与 SIGTERM 清理。
+测试覆盖范围包括：BME280 寄存器初始化顺序（每个 forced 周期先写 `CTRL_HUM` 再写 `CTRL_MEAS`）、校准寄存器解析与符号扩展、Bosch 参考补偿向量（ADC `519888` → `25.08°C`）、forced 模式时序与超时、I2C 断线重连重试、Magnus 湿度补偿与海平面气压公式、多传感器配置合并与 CLI 冲突、JSONL 追加与单传感器异常隔离、REST 路由/状态码/响应头、Web 静态资源与严格 CSP/内容长度 keep-alive、非 `/api/v1/` 路径保持 404、历史日志倒序分块读取/损坏行跳过/抽稀/截断标志、中英文案键一致性，以及严格/非严格启动与 SIGTERM 清理。
 
 仓库未配置 pytest、linter、格式化工具、类型检查器、Makefile 或 CI 工作流，请直接使用 `unittest`。
 
@@ -579,8 +669,8 @@ python3 -m sensor_nexus --host 127.0.0.1 --port 0
 
 ## 项目约定与实现要点
 
-- `GET` 只提供 `/api/v1/...` 路由；其他 GET 路径返回 `404`，`POST`/`PUT`/`DELETE`/`PATCH` 返回 `405`。
-- 除与 I2C 硬件通信所需的延迟导入 `smbus2` 外，运行时依赖保持纯标准库（`pyproject.toml` 中 `dependencies = []`）。
+- Web 界面直接挂在根路径 `/`（静态资源为 `/style.css`、`/app.js`），JSON 数据与历史接口为 `/api/v1/...` 路由；其他未匹配的 GET 路径返回 `404`，`POST`/`PUT`/`DELETE`/`PATCH` 返回 `405`。
+- 除与 I2C 硬件通信所需的延迟导入 `smbus2` 外，运行时依赖保持纯标准库（`pyproject.toml` 中 `dependencies = []`）；Web 前端也是纯原生 HTML/CSS/JS，不引用任何外部脚本、样式、字体或图表 CDN。
 - BME280 forced 模式每个周期都先写 `CTRL_HUM` 再写 `CTRL_MEAS`；I/O 异常时关闭并重新打开总线重试一次，再失败则抛出 `SensorError`。
 - `Calibration.apply()` 只返回物理量键值；`Sensor.read()` 负责加上 `sensor`、`driver` 和 `timestamp` 封装。
 - `DataLogger.start()` 在后台线程启动后立即记录一次，之后每隔 `interval_seconds` 记录；`record_once()` 使用 `_write_lock` 串行化写入。

@@ -155,7 +155,10 @@ def main() -> None:
 
     try:
         server = SensorNexusHTTPServer(
-            (app_cfg.server.host, app_cfg.server.port), sensors
+            (app_cfg.server.host, app_cfg.server.port),
+            sensors,
+            log_file=app_cfg.logging.file,
+            log_interval=app_cfg.logging.interval_seconds,
         )
     except OSError as exc:
         for s in sensors:
@@ -194,6 +197,11 @@ def main() -> None:
             if logger is not None
             else "disabled"
         ),
+        file=sys.stderr,
+        flush=True,
+    )
+    print(
+        f"Web UI: http://{bound_host}:{bound_port}/",
         file=sys.stderr,
         flush=True,
     )
