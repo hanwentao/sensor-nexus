@@ -1,4 +1,4 @@
-# sensor-nexus
+# Sensor Nexus
 
 [中文](README.md) | English
 

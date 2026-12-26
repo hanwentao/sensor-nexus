@@ -1,4 +1,4 @@
-# sensor-nexus
+# 传感器中枢 (sensor-nexus)
 
 中文 | [English](README-en.md)
 
