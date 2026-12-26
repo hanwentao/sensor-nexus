@@ -87,8 +87,14 @@ mkdir -p "$INSTALL_DIR"
 rm -rf "$INSTALL_DIR/sensor_nexus"
 cp -R "$PROJECT_DIR/sensor_nexus" "$INSTALL_DIR/sensor_nexus"
 find "$INSTALL_DIR/sensor_nexus" -type d -name __pycache__ -prune -exec rm -rf {} +
-if [[ -f "$PROJECT_DIR/README.md" ]]; then
-  cp "$PROJECT_DIR/README.md" "$INSTALL_DIR/README.md"
+for doc_file in README.md README-en.md; do
+  if [[ -f "$PROJECT_DIR/$doc_file" ]]; then
+    cp "$PROJECT_DIR/$doc_file" "$INSTALL_DIR/$doc_file"
+  fi
+done
+if [[ -d "$PROJECT_DIR/docs" ]]; then
+  rm -rf "$INSTALL_DIR/docs"
+  cp -R "$PROJECT_DIR/docs" "$INSTALL_DIR/docs"
 fi
 
 mkdir -p "$CONFIG_DIR"
