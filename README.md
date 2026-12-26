@@ -2,15 +2,16 @@
 
 中文 | [English](README-en.md)
 
-运行在树莓派等 Linux 设备上的轻量级传感器 Web API 服务。服务基于 **Python 标准库 HTTP 服务 + `smbus2`（I2C）/ `spidev`（SPI）**，无需 Web 框架或虚拟环境，要求 Python >= 3.10，可直接使用 Raspberry Pi OS 自带的系统 Python 运行。除访问硬件总线所需的 `smbus2` / `spidev` 外，运行时代码仅依赖 Python 标准库（`pyproject.toml` 中 `dependencies = []`），且 `smbus2`、`spidev` 都在首次打开对应 BME280 总线时才延迟导入。
+运行在树莓派等 Linux 设备上的轻量级传感器 Web API 服务。服务基于 **Python 标准库 HTTP 服务 + `smbus2`（I2C）/ `spidev`（SPI）/ `python3-libgpiod`（GPIO）**，无需 Web 框架或虚拟环境，要求 Python >= 3.10，可直接使用 Raspberry Pi OS 自带的系统 Python 运行。除访问硬件所需的 `smbus2` / `spidev` / `gpiod` 外，运行时代码仅依赖 Python 标准库（`pyproject.toml` 中 `dependencies = []`），且三者都在首次访问对应硬件时才延迟导入。
 
-当前支持 **Bosch BME280**（温度、气压、相对湿度，`driver: "bme280"`），同一驱动支持 **I2C 和 4 线 SPI** 两种接口，通过传感器配置中的 `interface` 字段（`"i2c"` 或 `"spi"`，默认 `"i2c"`）选择。驱动会校验芯片 ID（`0x60`），因此不会接受 BMP280 或其他总线设备。代码按驱动插件架构组织，便于后续接入其他传感器。
+当前支持 **Bosch BME280**（温度、气压、相对湿度，`driver: "bme280"`）和 **Aosong DHT11**（温度、相对湿度，`driver: "dht11"`）。BME280 同一驱动支持 **I2C 和 4 线 SPI** 两种接口，通过传感器配置中的 `interface` 字段（`"i2c"` 或 `"spi"`，默认 `"i2c"`）选择；驱动会校验芯片 ID（`0x60`），因此不会接受 BMP280 或其他总线设备。DHT11 通过 **GPIO 单总线**（`interface: "gpio"`，省略 `interface` 时自动采用）连接，直接使用系统 `python3-libgpiod`（兼容 libgpiod 1.6.x 与 2.x Python 绑定），不需要修改设备树 overlay 或重启。代码按驱动插件架构组织，便于后续接入其他传感器。
 
 ## 功能特性
 
 - **BME280 驱动（I2C / SPI）**：forced 模式按需实时测量、芯片 ID（`0x60`）校验、Bosch 官方浮点补偿公式，采用 2x 温度、16x 气压、1x 湿度过采样与 IIR 滤波系数 16。SPI 支持模式 0 与模式 3（最高 10 MHz），打开设备后先做一次 `CHIP_ID` dummy 读以把芯片从上电默认的 I2C 接口切换到 SPI 接口，再正式校验芯片 ID。发生 I/O、运行时或超时异常时自动关闭总线句柄、重新打开并重试一次，仍失败则抛出 `SensorError`；访问由互斥锁保护，支持多线程 HTTP 请求。
-- **校准与环境换算**：温度、气压、湿度偏移量；基于 Magnus 公式（保持水蒸气分压不变）的温度偏移湿度补偿；基于 ISA 公式按海拔换算海平面气压（QNH）。
-- **多传感器实例**：可同时配置多个 BME280（位于不同 I2C 总线/地址、不同 SPI 总线/片选，或 I2C 与 SPI 混合），每个实例有独立的 `id`、校准参数、`log_enabled` 开关和 `options` 字典。
+- **DHT11 驱动（GPIO）**：18 ms 起始低电平触发测量，基于内核边沿时间戳解码（不依赖用户态逐位轮询计时）；自动兼容 `python3-libgpiod` 1.6.x（Bookworm 默认，输出后背靠背释放并重新请求边沿监听）与 2.x（`LineSettings` + `reconfigure_lines` 原地重配，不释放线路）。按约 80 µs 响应高脉冲同步（兼容漏掉响应低电平首下降沿的情况），校验位时序、校验和与温湿度范围，支持小数位非零的新版 DHT11 与负温度编码。每次 `read()` 都发起新测量，强制相邻启动信号间隔至少约 1.1 s，失败自动关闭句柄重开并最多尝试 4 次，仍失败抛出 `SensorError`。
+- **校准与环境换算**：温度、气压、湿度偏移量；基于 Magnus 公式（保持水蒸气分压不变）的温度偏移湿度补偿；基于 ISA 公式按海拔换算海平面气压（QNH）。`Calibration.apply()` 只处理读数中存在的物理量：DHT11 支持温度/湿度偏移与湿度温补，不支持气压偏移与海拔换算（配置阶段即拒绝非零 `pressure_offset` 与非空 `altitude_m`）。
+- **多传感器实例**：可同时配置多个 BME280（不同 I2C 总线/地址、不同 SPI 总线/片选）与 DHT11（不同 GPIO 引脚或 gpiochip），支持 I2C、SPI、GPIO 混合挂载，每个实例有独立的 `id`、校准参数和 `log_enabled` 开关。
 - **Web 监控仪表盘**：内置浏览器界面（根路径 `/`），醒目展示当前读数与较上次变化，绘制实时变化曲线（默认每 5 秒更新、可调间隔与窗口、可暂停）和从 JSONL 日志读取的历史曲线（预设时段与自定义起止时间、保形抽稀）。支持中文/English 一键切换与浅色/深色主题（记忆选择），纯原生 HTML/CSS/Canvas 渲染，不加载任何外部脚本、字体或样式，离线局域网可用。
 - **统一 JSON REST API**：提供 `/api/v1/...` 版本化路由，使用 HTTP/1.1 与 `Content-Length`，返回 `Content-Type: application/json; charset=utf-8`，默认开启 CORS（`Access-Control-Allow-Origin: *`）和 `Cache-Control: no-store`。除根路径 `/`（及其静态资源 `/style.css`、`/app.js`）提供仪表盘外，其余未匹配的 GET 路径仍返回 404，`POST`/`PUT`/`DELETE`/`PATCH` 返回 405。
 - **定时 JSONL 落盘**：后台线程按固定间隔把读数追加为 JSON Lines（JSONL），启动后立即记录首轮。单个传感器读取失败只向 stderr（systemd 下进入 journald）记录错误，不影响其他传感器写入。
@@ -31,11 +32,12 @@ sensor-nexus/
 │   └── sensors/
 │       ├── base.py             # Sensor 抽象基类、SensorError 与统一读数/状态封装
 │       ├── bme280.py           # BME280 I2C/SPI 驱动与补偿计算
+│       ├── dht11.py            # DHT11 GPIO 驱动（python3-libgpiod v1/v2 适配与帧解码）
 │       └── __init__.py         # 驱动注册表 DRIVERS 与 create_sensor 工厂
 ├── deploy/
 │   ├── sensor-nexus.service    # systemd 单元模板
 │   └── install.sh              # 在目标树莓派上运行的安装脚本
-├── tests/                      # 标准库 unittest 测试（含内存模拟 SMBus 与 SpiDev）
+├── tests/                      # 标准库 unittest 测试（含内存模拟 SMBus、SpiDev 与 gpiod v1/v2）
 ├── config.example.json         # 示例 JSON 配置
 └── pyproject.toml              # 包元数据（要求 Python >= 3.10）
 ```
@@ -44,7 +46,7 @@ sensor-nexus/
 
 ### 1. 接线（3.3V 电平）
 
-I2C 与 SPI 使用芯片上不同的引脚功能，同一颗 BME280 不能同时接两种总线。请确认逻辑电平为 3.3V。
+BME280 的 I2C 与 SPI 使用芯片上不同的引脚功能，同一颗 BME280 不能同时接两种总线。请确认逻辑电平为 3.3V。
 
 #### I2C 接线
 
@@ -70,6 +72,24 @@ I2C 与 SPI 使用芯片上不同的引脚功能，同一颗 BME280 不能同时
 
 > 注意：很多廉价 BME280 转接板只引出 4 个 I2C 针脚（VCC、GND、SCL、SDA），或在 PCB 上把 CSB 固定接高、未引出 SDO/CSB，这类模块无法使用 SPI。请选择明确支持 SPI、引出了 CSB 与 SDO 的模块，并参考其丝印/原理图确认引脚对应关系。
 
+#### DHT11 接线（GPIO 单总线，3.3V）
+
+以常见的 3 针 DHT11 模块接在 BCM GPIO4 上为例：
+
+| DHT11 模块引脚 | 树莓派物理引脚 | 说明 |
+|---|---|---|
+| VCC（+ / 标有 3V3 或电源正） | Pin 1（3.3V） | 使用 3.3V 供电可避免数据线上拉到 5V 损坏 GPIO |
+| DATA（OUT / S / SIG） | Pin 7（BCM GPIO4） | 配置中的 `pin` 填 BCM 编号 `4`，不是物理针脚号 `7` 或 `4` |
+| GND（- / 电源负） | Pin 6（GND） | 地 |
+
+接线与使用要点：
+
+- **`pin` 使用 BCM GPIO 编号**（即 gpiochip 上的线路偏移量，line offset），例如 GPIO4 对应物理 Pin 7、BCM 编号为 `4`。可通过 `pinout` 命令或官方针脚图核对物理针脚与 BCM 编号的对应关系。
+- **上拉电阻**：DHT11 数据总线空闲为高电平，需要 DATA 到 3.3V 的上拉。市售 3 针模块通常在板上已带 4.7kΩ 或 10kΩ 上拉电阻；裸 4 针 DHT11（中间有空脚 NC 的封装）一般**需要外接** 4.7kΩ–10kΩ 上拉电阻到 3.3V。在 libgpiod 1.6.x 后端 release/re-request 的极短间隙中，外部上拉也能保证总线稳定保持高电平。
+- **严禁把 DATA 直接上拉到 5V 接入树莓派 GPIO**：树莓派 GPIO 不耐 5V。若模块只能接 5V 供电，必须加分压或电平转换电路，或直接把 VCC 接 3.3V（DHT11 工作电压通常为 3.3V–5.5V）。
+- **避开已占用或特殊功能的引脚**：若同时使用 I2C，GPIO2/GPIO3（Pin 3/Pin 5）已被占用，不要再分配给 DHT11；同样避免与 SPI、UART 或其他服务使用的引脚冲突。也不要对同一引脚启用内核 `dtoverlay=dht11` overlay——内核驱动会独占该 GPIO 并导致本服务报 `Device or resource busy`。
+- 驱动通过内部上拉标志尝试启用片内上拉（不支持时自动降级），但片内上拉阻值较大（约几十 kΩ），长线或高干扰环境下仍应使用外部 4.7kΩ–10kΩ 上拉并保持连线尽量短。
+
 ### 2. 开启总线并安装依赖
 
 I2C 在 Raspberry Pi OS 上执行：
@@ -94,7 +114,21 @@ ls -l /dev/spidev*         # 确认出现 /dev/spidev0.0、/dev/spidev0.1 等实
 
 SPI 设备无法通过 `i2cdetect` 枚举；请用 `ls -l /dev/spidev*` 确认设备节点存在，并用正确的 `bus`、`chip_select` 启动服务后检查读数（或开启 `strict_startup` 做启动自检）。
 
-运行时代码只使用标准库，`smbus2`（I2C）与 `spidev`（SPI）分别在首次打开对应 BME280 总线时延迟导入。在 Raspberry Pi OS 上按上文用 apt 安装即可；在使用 pip 的环境中，也可通过可选依赖 `pip install '.[bme280]'` 安装 `smbus2>=0.4`、`pip install '.[bme280-spi]'` 安装 `spidev>=3.5`（两者都用可写 `pip install '.[bme280,bme280-spi]'`）。
+DHT11 使用 GPIO 单总线，**不需要**在 `raspi-config` 中开启 I2C/SPI，也不需要配置 `dtoverlay=dht11` 或重启（本驱动直接在用户态通过 `python3-libgpiod` 读取 GPIO 边沿）：
+
+```bash
+sudo apt update
+sudo apt install -y python3-libgpiod gpiod
+ls -l /dev/gpiochip*             # 确认 GPIO 字符设备节点存在
+gpiodetect                       # 列出系统 gpiochip（可选，来自 gpiod 命令行工具包）
+gpioinfo                         # 查看线路占用状态，避免选用已被占用的线路
+```
+
+上面 `python3-libgpiod` 提供 Python 模块 `gpiod`；`gpiod` 这个 apt 包提供的是 `gpioinfo`、`gpiodetect` 等排查命令，两者不要混淆。Raspberry Pi OS Bookworm 默认 apt 源中的 `python3-libgpiod` 是 1.6.3，Trixie 及 `bookworm-backports` 中是 2.x，本驱动**自动兼容两代 API**，Bookworm 用户直接安装默认 apt 包即可，无需切换 backports。
+
+不同机型上树莓派排针 GPIO 对应的 gpiochip 编号可能不同（例如树莓派 5 使用 RP1 芯片），请用 `gpiodetect` / `gpioinfo` 核对 GPIO 线路所在的芯片编号，并在配置中用 `gpio_chip`（默认 `0`，对应 `/dev/gpiochip0`）指定。
+
+运行时代码只使用标准库，`smbus2`（I2C）、`spidev`（SPI）与 `gpiod`（GPIO）分别在首次打开对应传感器硬件时延迟导入。在 Raspberry Pi OS 上按上文用 apt 安装即可；在使用 pip 的环境中，也可通过可选依赖安装：BME280 用 `pip install '.[bme280]'`（`smbus2>=0.4`）与 `pip install '.[bme280-spi]'`（`spidev>=3.5`），DHT11 用 `pip install '.[dht11]'`（`gpiod>=1.6`）。注意 pip 安装 `gpiod` 会从源码编译扩展，需要系统已安装 `libgpiod-dev` 与 Python 头文件，因此在树莓派上优先推荐 apt 的 `python3-libgpiod`。
 
 ### 3. 非 root 运行权限
 
@@ -102,19 +136,21 @@ SPI 设备无法通过 `i2cdetect` 枚举；请用 `ls -l /dev/spidev*` 确认�
 
 - I2C：`/dev/i2c-*` 通常归属 `root:i2c`（`0660`），用户需在 `i2c` 组。
 - SPI：`/dev/spidev*` 通常归属 `root:spi`（`0660`），用户需在 `spi` 组（注意它与 I2C 的 `i2c` 是不同的组）。
+- GPIO（DHT11）：`/dev/gpiochip*` 通常归属 `root:gpio`（`0660`），用户需在 `gpio` 组。
 
 ```bash
 sudo usermod -aG i2c <user>       # 仅 I2C
 sudo usermod -aG spi <user>       # 仅 SPI
-# 或同时使用两种接口：
-sudo usermod -aG i2c,spi <user>
+sudo usermod -aG gpio <user>      # 仅 GPIO（DHT11）
+# 或同时使用多种接口（按需组合）：
+sudo usermod -aG i2c,spi,gpio <user>
 ```
 
-可用 `ls -l /dev/i2c-* /dev/spidev*` 核对实际属组与权限。用户需重新登录，或在 systemd 服务中配置补充组并重启服务后，组成员身份才会生效。systemd 相关设置见下文“以非 root 用户运行”一节。
+可用 `ls -l /dev/i2c-* /dev/spidev* /dev/gpiochip*` 核对实际属组与权限。用户需重新登录，或在 systemd 服务中配置补充组并重启服务后，组成员身份才会生效。systemd 相关设置见下文“以非 root 用户运行”一节。
 
 ## 快速开始
 
-以下命令都在项目根目录执行。开发和手动运行无需安装步骤，直接通过 `python3 -m sensor_nexus` 启动（要求 Python >= 3.10），但要与真实硬件通信必须先安装对应的总线库（I2C 用 `smbus2`，SPI 用 `spidev`）。
+以下命令都在项目根目录执行。开发和手动运行无需安装步骤，直接通过 `python3 -m sensor_nexus` 启动（要求 Python >= 3.10），但要与真实硬件通信必须先安装对应的硬件库（BME280 I2C 用 `smbus2`，BME280 SPI 用 `spidev`，DHT11 GPIO 用 `python3-libgpiod`）。
 
 ### 1. 默认参数直接运行
 
@@ -153,6 +189,16 @@ python3 -m sensor_nexus \
   --interface spi --bus 0 --chip-select 0 \
   --host 0.0.0.0 --port 8000
 ```
+
+通过 GPIO 连接隐式默认 DHT11（例如 BCM GPIO4，对应物理 Pin 7）：
+
+```bash
+python3 -m sensor_nexus \
+  --driver dht11 --pin 4 --gpio-chip 0 \
+  --host 0.0.0.0 --port 8000 --strict-startup
+```
+
+此时隐式默认传感器为 `id: "dht11"`、`driver: "dht11"`、`interface: "gpio"`（可显式写 `--interface gpio`），`pin` 必填，省略 `--gpio-chip` 时默认 `0`。只有默认 BME280 时仍保持原有默认参数不变。
 
 也可以用扁平校准 JSON 文件代替逐个偏移量参数：
 
@@ -248,21 +294,24 @@ python3 -m sensor_nexus --config config.json
 | 字段 | 类型 / 默认值 | 说明 |
 |---|---|---|
 | `id` | 字符串，必填 | 实例标识符，须匹配 `^[A-Za-z0-9_-]+$`；用于 URL 和 JSON 输出 |
-| `driver` | 字符串，`"bme280"` | 驱动名；必须在 `sensor_nexus.sensors.DRIVERS` 中注册（当前仅支持 `"bme280"`） |
-| `interface` | 字符串，`"i2c"` | 总线接口：`"i2c"` 或 `"spi"`（只能是这两个字符串之一） |
-| `bus` | 整数，I2C 为 `1`、SPI 为 `0` | 总线号，须 `>= 0`；I2C 下对应 `/dev/i2c-<bus>`，SPI 下对应 `/dev/spidev<bus>.<chip_select>` 的总线号。省略时按 `interface` 取默认 `1`（I2C）或 `0`（SPI） |
-| `address` | 字符串或整数，`"0x77"` | I2C 从机地址，范围 `0x03`–`0x77`；支持十六进制字符串（`"0x76"`）、十进制整数（`118`）或十进制字符串（`"118"`），不接受布尔值。**仅 `interface: "i2c"` 可用**；SPI 传感器的 JSON 配置中写 `address` 会被拒绝 |
+| `driver` | 字符串，`"bme280"` | 驱动名；必须在 `sensor_nexus.sensors.DRIVERS` 中注册（当前支持 `"bme280"` 和 `"dht11"`） |
+| `interface` | 字符串，省略时 `bme280` 为 `"i2c"`、`dht11` 为 `"gpio"` | 接口类型：`"i2c"`、`"spi"` 或 `"gpio"`。`bme280` 只允许 `"i2c"`/`"spi"`，`dht11` 只允许 `"gpio"`，驱动与接口不匹配即报错 |
+| `bus` | 整数，I2C 为 `1`、SPI 为 `0` | 总线号，须 `>= 0`；I2C 下对应 `/dev/i2c-<bus>`，SPI 下对应 `/dev/spidev<bus>.<chip_select>` 的总线号。省略时按 `interface` 取默认 `1`（I2C）或 `0`（SPI）。**不用于 `gpio` 接口**，`interface: "gpio"` 下显式写 `bus` 会报错 |
+| `address` | 字符串或整数，`"0x77"` | I2C 从机地址，范围 `0x03`–`0x77`；支持十六进制字符串（`"0x76"`）、十进制整数（`118`）或十进制字符串（`"118"`），不接受布尔值。**仅 `interface: "i2c"` 可写**；在 `interface: "spi"` 或 `"gpio"` 下显式写 `address` 都会被拒绝 |
 | `chip_select` | 整数，`0`（SPI 默认） | SPI 片选（设备）号，范围 `0`–`255`，即 `/dev/spidev<bus>.<chip_select>` 中的 `<chip_select>`（如 CE0 为 `0`、CE1 为 `1`）。**仅 `interface: "spi"` 可设置** |
 | `max_speed_hz` | 整数，`1000000` | SPI 时钟频率（Hz），范围 `1`–`10000000`（BME280 SPI 最大时钟 10 MHz）。**仅 `interface: "spi"` 可设置** |
 | `spi_mode` | 整数，`0` | SPI 模式，只能是 `0`（CPOL=0, CPHA=0）或 `3`（CPOL=1, CPHA=1），BME280 不支持模式 1/2。**仅 `interface: "spi"` 可设置** |
+| `pin` | 整数，无默认（GPIO 必填） | BCM GPIO 编号（gpiochip 线路偏移量），范围 `0`–`1023`，必须是整数且不能为布尔值。**仅 `interface: "gpio"`（DHT11）可用且必填**；I2C/SPI 下写出报错 |
+| `gpio_chip` | 整数，`0` | GPIO 芯片编号，`0` 对应 `/dev/gpiochip0`、`1` 对应 `/dev/gpiochip1`，范围 `0`–`1023`，必须是整数且不能为布尔值。**仅 `interface: "gpio"` 可设置** |
 | `log_enabled` | 布尔值，`true` | 是否参与向 `logging.file` 的周期写入；为 `false` 时 HTTP 端点仍可正常访问该传感器 |
-| `calibration` | 对象，见下节默认值 | 该传感器实例独立的校准参数 |
-| `options` | 对象，`{}` | 预留给驱动扩展的自由格式字典，必须是 JSON 对象；内置 `bme280` 驱动当前忽略此字段（SPI 参数使用上面的独立字段） |
+| `calibration` | 对象，见下节默认值 | 该传感器实例独立的校准参数（DHT11 不支持气压校准项，见下节） |
+| `options` | 对象，`{}` | 预留给驱动扩展的自由格式字典，必须是 JSON 对象；内置 `bme280` 与 `dht11` 驱动当前均忽略此字段（总线/GPIO 参数使用上面的独立字段） |
 
 补充规则：
 
-- `chip_select`、`max_speed_hz`、`spi_mode` 必须是整数（不接受布尔值 `true`/`false`）；它们只在 `interface: "spi"` 时允许出现，在 `interface: "i2c"` 下写出即报错。反过来，SPI 下也不能写 `address`（SPI 用片选号寻址，没有 `0x77` 这类 I2C 地址）。
-- 在 `GET /api/v1/sensors` 中：I2C 传感器返回 `"interface": "i2c"`、`"bus"` 和两位小写十六进制字符串 `"address"`（如 `"0x76"`，即使配置时写的是十进制整数）；SPI 传感器返回 `"interface": "spi"`、`"bus"`、`"chip_select"`、`"max_speed_hz"`、`"spi_mode"`，不返回 `address`。
+- `chip_select`、`max_speed_hz`、`spi_mode` 必须是整数（不接受布尔值 `true`/`false`）；它们只在 `interface: "spi"` 时允许出现，在 `interface: "i2c"` 或 `"gpio"` 下写出即报错。反过来，非 I2C 接口（`spi`、`gpio`）都不能写 `address`。
+- `pin` 和 `gpio_chip` 只在 `interface: "gpio"` 时允许出现；GPIO 下也不允许写 `bus`。在 `SensorConfig` 内部，GPIO 传感器的 `bus` 与 `address` 会被规范化为 `None`。
+- 在 `GET /api/v1/sensors` 中：I2C 传感器返回 `"interface": "i2c"`、`"bus"` 和两位小写十六进制字符串 `"address"`（如 `"0x76"`，即使配置时写的是十进制整数）；SPI 传感器返回 `"interface": "spi"`、`"bus"`、`"chip_select"`、`"max_speed_hz"`、`"spi_mode"`，不返回 `address`；GPIO 传感器返回 `"interface": "gpio"`、`"gpio_chip"`、`"pin"`，不返回 `bus` 和 `address`。
 
 `interface: "spi"` 的单传感器配置示例（接在 SPI0 CE0 上，对应 `/dev/spidev0.0`）：
 
@@ -308,6 +357,51 @@ python3 -m sensor_nexus --config config.json
 }
 ```
 
+DHT11 单传感器配置示例（接在 BCM GPIO4 上，省略 `interface` 自动为 `"gpio"`）：
+
+```json
+{
+  "sensors": [
+    {
+      "id": "living_dht11",
+      "driver": "dht11",
+      "pin": 4,
+      "gpio_chip": 0,
+      "log_enabled": true,
+      "calibration": {
+        "enabled": true,
+        "temp_offset": 0.0,
+        "humidity_offset": 0.0,
+        "rh_temp_compensation": true
+      }
+    }
+  ]
+}
+```
+
+也可以把 BME280 与 DHT11 放在同一个 `sensors` 数组里混合使用：
+
+```json
+{
+  "sensors": [
+    {
+      "id": "indoor_bme280",
+      "driver": "bme280",
+      "interface": "i2c",
+      "bus": 1,
+      "address": "0x77"
+    },
+    {
+      "id": "bedroom_dht11",
+      "driver": "dht11",
+      "pin": 17
+    }
+  ]
+}
+```
+
+> 注意：仓库自带的 `config.example.json` 默认只包含一个 I2C BME280，以免未接 DHT11 的部署在默认 GPIO 上发起采样；接入 DHT11 时请按上面的示例在 `sensors` 中添加对应条目。
+
 ### `calibration` 字段
 
 | 字段 | 类型 / 默认值 | 说明 |
@@ -323,17 +417,24 @@ python3 -m sensor_nexus --config config.json
 
 > 注意：`altitude_m` 的海平面气压换算独立于 `enabled`。只要配置了非空 `altitude_m`，就会输出 `pressure_sea_level_hpa`：当 `enabled: true` 时基于叠加 `pressure_offset` 后的本站气压计算；当 `enabled: false` 时不应用任何偏移量，基于原始本站气压计算。
 
+**DHT11 的校准差异**：
+
+- DHT11 的 `values` 只包含 `temperature_c` 和 `humidity_percent`（不带 `pressure_hpa`），输出同样四舍五入到两位小数（传感器原生分辨率通常为 1 °C / 1 %RH，部分新版兼容 0.1 步进）。
+- `temp_offset`、`humidity_offset`、`rh_temp_compensation`、`enabled` 均正常生效；湿度计算同样先应用温度补偿再叠加 `humidity_offset` 并钳制在 `0`–`100`。
+- DHT11 没有气压传感器，因此 `calibration` 中 `pressure_offset` 只能是默认的 `0.0`（写非零值报错），`altitude_m` 只能是 `null`（写数值报错）。通用模板里保留 `pressure_offset: 0.0` 和 `altitude_m: null` 是允许的。
+
 ### 配置优先级与合并规则
 
 对应配置的总体优先级为：**显式 CLI 参数 > 配置文件 > 内置默认值**。
 
 - **通用参数覆盖**：`--host`、`--port` 和 `--log-interval` 在显式给出时覆盖配置文件对应项。`--log-file` 在显式给出时覆盖 `logging.file`；省略时保留配置文件的 `logging.file`（包括 `null`），若仍无落盘路径再回退到校准文件中的 `log_file`。`--strict-startup` 可强制把 `strict_startup` 设为 `true`，但没有对应的 CLI 参数把配置文件中的 `strict_startup: true` 强制改回 `false`。
-- **隐式默认传感器**：当配置中没有 `sensors` 数组时（包括未传 `--config`、普通配置文件缺少 `sensors` 或传入扁平校准文档），程序会创建一个默认 BME280 传感器（`id: "bme280"`、`interface: "i2c"`、`bus: 1`、`address: "0x77"`）。此时以下单传感器 CLI 参数作用于该默认实例：
-  - `--sensor-id`、`--bus`、`--address`、`--interface`、`--chip-select`、`--max-speed-hz`、`--spi-mode`
+- **隐式默认传感器**：当配置中没有 `sensors` 数组时（包括未传 `--config`、普通配置文件缺少 `sensors` 或传入扁平校准文档），程序默认创建一个 BME280 传感器（`driver: "bme280"`、`id: "bme280"`、`interface: "i2c"`、`bus: 1`、`address: "0x77"`）；若显式指定 `--driver dht11`，则创建隐式 DHT11（`id` 默认为 `"dht11"`，`interface` 默认为 `"gpio"`）。此时以下单传感器 CLI 参数作用于该默认实例：
+  - `--driver`、`--sensor-id`、`--bus`、`--address`、`--interface`、`--chip-select`、`--max-speed-hz`、`--spi-mode`、`--pin`、`--gpio-chip`
   - `--calibration-file`（导入扁平校准 JSON）
   - `--temp-offset`、`--pressure-offset`、`--humidity-offset`、`--altitude`、`--no-rh-temp-comp`、`--no-calibration`
-- **隐式传感器的 SPI 参数约束**：使用 `--interface spi` 时，`bus` 未给出则默认为 `0`，`chip_select` 默认 `0`、`max_speed_hz` 默认 `1000000`、`spi_mode` 默认 `0`。`--interface spi` 与 `--address` 互斥（报 `ValueError`）；`--chip-select`、`--max-speed-hz`、`--spi-mode` 不能用于 I2C（即不能与 `--interface i2c` 一起用，也不能在不指定 `--interface spi` 时单独使用）。隐式默认传感器的 `interface` 只能通过 CLI `--interface` 指定，JSON 配置文件顶层的 `interface` 键不会映射到隐式默认传感器（请使用 `sensors` 数组配置接口）。
-- **显式 `sensors` 数组冲突**：如果配置文件包含 `sensors`，再传入 `--sensor-id`、`--bus`、`--address`、`--interface`、`--chip-select`、`--max-speed-hz`、`--spi-mode`、`--temp-offset`、`--pressure-offset`、`--humidity-offset`、`--altitude`、`--no-rh-temp-comp` 或 `--no-calibration` 会被拒绝执行（`load_config` 抛出 `ValueError`，CLI 报错退出），以免误改多个传感器实例。请把这些设置写进各传感器的 JSON 配置项中。
+- **隐式传感器的 SPI 参数约束**：使用 `--interface spi` 时，`bus` 未给出则默认为 `0`，`chip_select` 默认 `0`、`max_speed_hz` 默认 `1000000`、`spi_mode` 默认 `0`。`--interface spi` 与 `--address` 互斥（报 `ValueError`）；`--chip-select`、`--max-speed-hz`、`--spi-mode` 不能用于 I2C 或 GPIO（即不能与 `--interface i2c`/`--interface gpio` 一起用，也不能在不指定 `--interface spi` 时单独使用）。隐式默认传感器的 `interface` 只能通过 CLI `--interface` 指定，JSON 配置文件顶层的 `interface` 键不会映射到隐式默认传感器（请使用 `sensors` 数组配置接口）。
+- **隐式传感器的 GPIO / DHT11 参数约束**：`--driver dht11` 时 `interface` 默认 `"gpio"`；`pin` 必填（`--pin`），`gpio_chip` 默认 `0`（可用 `--gpio-chip` 指定）。`--interface gpio` 与 `--address`、`--bus`、`--chip-select`、`--max-speed-hz`、`--spi-mode` 均互斥；`--pin` 和 `--gpio-chip` 只能用于 `gpio` 接口（例如不能与 BME280 搭配）。使用 `--driver dht11` 时也不能传非零 `--pressure-offset` 或 `--altitude`。扁平校准 JSON 文件若含非零 `pressure_offset` 或非空 `altitude_m`，作用于隐式 DHT11 时同样会被拒绝。
+- **显式 `sensors` 数组冲突**：如果配置文件包含 `sensors`，再传入 `--driver`、`--sensor-id`、`--bus`、`--address`、`--interface`、`--chip-select`、`--max-speed-hz`、`--spi-mode`、`--pin`、`--gpio-chip`、`--temp-offset`、`--pressure-offset`、`--humidity-offset`、`--altitude`、`--no-rh-temp-comp` 或 `--no-calibration` 会被拒绝执行（`load_config` 抛出 `ValueError`，CLI 报错退出），以免误改多个传感器实例。请把这些设置写进各传感器的 JSON 配置项中。
 - **`--calibration-file` 的特殊性**：它用于向隐式默认传感器导入扁平校准文件，可包含校准字段以及 `log_file` / `log_interval_seconds`，其他键会被拒绝。它与定义了 `sensors` 的配置文件一起使用时不会触发上述冲突，但其校准字段不会写入 `sensors` 中的实例（多传感器应为每个实例直接配置 `calibration`），仅 `log_file` / `log_interval_seconds` 仍按上述日志优先级作为回退值生效。此外，不能把一个扁平校准 `--config` 与 `--calibration-file` 同时使用，否则报错。
 - **不隐式加载校准文件**：程序不会自动读取家目录或其他默认位置的校准 JSON，必须通过 `--config`、`--calibration-file` 或校准 CLI 参数显式指定。
 - **扁平校准 JSON 作为 `--config`**：当 JSON 顶层没有 `sensors` 键，且至少包含一个校准字段或 `log_file` / `log_interval_seconds` 时，会被识别为扁平校准文档。它的校准字段会映射到默认传感器，`log_file` / `log_interval_seconds` 会映射到日志配置。此类文档不允许混入其他顶层键（包括 `server`、`logging` 配置节）；多传感器或完整配置请使用带 `sensors` 的标准结构。
@@ -347,13 +448,16 @@ python3 -m sensor_nexus --config config.json
 | `--config PATH` | 从 `PATH` 加载 JSON 配置文件 |
 | `--host HOST`、`--port PORT` | 覆盖 HTTP 绑定地址与端口（`0`–`65535`） |
 | `--strict-startup` | 强制在传感器启动自检读取失败时中止启动 |
-| `--sensor-id ID` | 隐式默认传感器的 `id`（不可用于带 `sensors` 的配置） |
-| `--bus N` | 隐式默认传感器的总线号（I2C 总线或 SPI 总线；I2C 默认 `1`，SPI 默认 `0`） |
-| `--address ADDR` | 隐式默认传感器的 I2C 地址，支持十六进制（`0x76`）或十进制（`118`）；不可与 `--interface spi` 同用 |
-| `--interface {i2c,spi}` | 隐式默认传感器的总线接口（默认 `i2c`；不可用于带 `sensors` 的配置） |
+| `--driver {bme280,dht11}` | 隐式默认传感器的驱动（默认 `bme280`；选 `dht11` 时默认 `interface=gpio`、`id=dht11`；不可用于带 `sensors` 的配置） |
+| `--sensor-id ID` | 隐式默认传感器的 `id`（默认 `bme280` 或 `dht11`；不可用于带 `sensors` 的配置） |
+| `--bus N` | 隐式默认传感器的 I2C/SPI 总线号（I2C 默认 `1`，SPI 默认 `0`；不可与 GPIO 接口同用） |
+| `--address ADDR` | 隐式默认传感器的 I2C 地址，支持十六进制（`0x76`）或十进制（`118`）；不可与 `--interface spi` 或 `--interface gpio` 同用 |
+| `--interface {i2c,spi,gpio}` | 隐式默认传感器的接口（默认 `i2c`；`--driver dht11` 时默认 `gpio`；不可用于带 `sensors` 的配置） |
 | `--chip-select N` | 隐式默认传感器的 SPI 片选号（默认 `0`，范围 `0`–`255`；需配合 `--interface spi`） |
 | `--max-speed-hz HZ` | 隐式默认传感器的 SPI 时钟 Hz（默认 `1000000`，范围 `1`–`10000000`；需配合 `--interface spi`） |
 | `--spi-mode MODE` | 隐式默认传感器的 SPI 模式，取 `0`（默认）或 `3`（需配合 `--interface spi`） |
+| `--pin N` | DHT11 的 BCM GPIO 编号（gpiochip 线路偏移量，范围 `0`–`1023`；`--driver dht11` 时必填） |
+| `--gpio-chip N` | DHT11 所在的 gpiochip 编号（默认 `0` 即 `/dev/gpiochip0`，范围 `0`–`1023`；仅 GPIO 接口可用） |
 | `--calibration-file PATH` | 为隐式默认传感器导入扁平校准 JSON 文件 |
 | `--temp-offset X`、`--pressure-offset X`、`--humidity-offset X` | 覆盖校准偏移量（作用于隐式默认传感器） |
 | `--altitude METERS` | 设置 `altitude_m`（作用于隐式默认传感器） |
@@ -374,13 +478,15 @@ systemctl status sensor-nexus.service --no-pager -l
 
 常见启动报错及原因：
 
-- `Error: invalid configuration: ...` —— JSON 语法错误、配置节含未知键、传感器 `id` 重复或非法、端口或地址越界、布尔字段类型不对、I2C/SPI 专属参数混用（如 SPI 下写 `address` 或 `spi_mode: 1`），或单传感器 CLI 覆盖参数与 `sensors` 数组冲突。
+- `Error: invalid configuration: ...` —— JSON 语法错误、配置节含未知键、传感器 `id` 重复或非法、端口或地址越界、布尔字段类型不对、I2C/SPI/GPIO 专属参数混用（如 SPI 下写 `address` 或 `spi_mode: 1`、`gpio` 下写 `bus`、漏写 `pin`、DHT11 配置非零 `pressure_offset` 或 `altitude_m`），或单传感器 CLI 覆盖参数与 `sensors` 数组冲突。
 - `Error: cannot start data logger: [Errno 13] Permission denied: ...` —— 运行服务的用户无权以追加模式打开配置的 `logging.file`。请修正文件/目录属主与权限，或把 `logging.file` 改到该用户可写的目录；`strict_startup: false` 不会跳过此检查。
 - `Error: cannot bind HTTP server on ...: [Errno 98] Address already in use` —— 另一个进程（例如旧的服务实例或其他 Web 服务）已在监听该端口。安装脚本故意不会杀掉占用端口的进程。
-- `Warning: sensor '...' not readable at startup: ...` —— 在 `strict_startup: false` 下启动仍会继续。I2C 请用 `i2cdetect -y <bus>` 检查总线并确认 `address` 与实际一致；SPI 请用 `ls -l /dev/spidev*` 确认设备节点存在，并核对 `bus`、`chip_select`、接线（MOSI/MISO/SCK/CSB）与 `spi_mode`。两种情况都要确认模块是 BME280（芯片 ID `0x60`）。
+- `Warning: sensor '...' not readable at startup: ...` —— 在 `strict_startup: false` 下启动仍会继续。I2C 请用 `i2cdetect -y <bus>` 检查总线并确认 `address` 与实际一致；SPI 请用 `ls -l /dev/spidev*` 确认设备节点存在，并核对 `bus`、`chip_select`、接线（MOSI/MISO/SCK/CSB）与 `spi_mode`，两种情况都要确认模块是 BME280（芯片 ID `0x60`）。DHT11 请用 `ls -l /dev/gpiochip*`、`gpiodetect`、`gpioinfo` 检查设备节点、权限与引脚占用，并核对 BCM `pin` 编号、DATA/GND/VCC 接线、外部上拉和 `gpio_chip` 是否选对。
 - `cannot open SPI device /dev/spidev... (check that SPI is enabled and user has access)` —— SPI 未在 `raspi-config` 中启用（导致 `/dev/spidev*` 不存在）、`bus`/`chip_select` 对应的设备节点不存在，或当前用户没有访问权限（需加入 `spi` 组，见“非 root 运行权限”）。
-- `spidev is not installed; ...` 或 `smbus2 is not installed; ...` —— 系统 Python 环境缺少对应总线库。分别用 `sudo apt install python3-spidev` 或 `sudo apt install python3-smbus2` 安装；非严格启动下进程仍会启动 HTTP，但读数接口返回 `503`，补齐依赖后下一次请求会自动重连。
+- `smbus2 is not installed; ...`、`spidev is not installed; ...` 或 `gpiod (python3-libgpiod) is not installed; ...` —— 系统 Python 环境缺少对应硬件库。分别用 `sudo apt install python3-smbus2`、`sudo apt install python3-spidev` 或 `sudo apt install python3-libgpiod` 安装；非严格启动下进程仍会启动 HTTP，但读数接口返回 `503`，补齐依赖后下一次请求会自动重连重试。
 - `unexpected chip ID ... on SPI bus ... chip select ...` —— SPI 线上读到的芯片 ID 不是 `0x60`（例如 `0x58` 是 BMP280）。常见原因：模块在板上把 CSB 拉死不支持 SPI、MOSI/MISO 接反或接错针脚、CSB 没接或 `chip_select` 与实际片选不符、SPI 模式/速率不匹配，或把 BMP280 误当 BME280 使用。
+- DHT11 报 `Device or resource busy`（`Errno 16`）—— 对应 GPIO 已被其他进程或内核驱动占用。用 `gpioinfo` 查看线路 consumer；最常见原因是在 `/boot/firmware/config.txt`（或 `/boot/config.txt`）中配置过 `dtoverlay=dht11,gpiopin=...` 让内核 IIO 驱动占用了同一引脚。本驱动不需要该 overlay，请移除对应 `dtoverlay=dht11` 行并重启后再启动本服务；也要确认没有其他脚本或服务在同时使用同一 GPIO。
+- DHT11 报 `timed out waiting for response edges`、`checksum mismatch`、`ambiguous bit high pulse` 或 `GPIO edge buffer overflow` —— 驱动内部已自动按最小间隔重试（默认最多 4 次），全部失败才会返回上述 `SensorError`（HTTP 为 `503`）。偶发一两次后自动恢复通常是 GPIO 边沿中断受系统调度抖动影响；持续失败请重点检查：DATA 是否接在配置的 BCM 引脚（不是物理针脚号）、是否有 4.7kΩ–10kΩ 上拉到 3.3V、DATA 是否被错误上拉到 5V 导致电平异常、连线是否过长或接触不良、供电是否稳定。
 
 ## HTTP API
 
@@ -437,6 +543,20 @@ systemctl status sensor-nexus.service --no-pager -l
 
 - `timestamp` 为带本地时区偏移的 ISO 8601 时间字符串（精确到秒），在传感器读取完成后生成。
 - 仅当 `altitude_m` 非空时才包含 `pressure_sea_level_hpa`。
+
+DHT11 传感器的 `values` 只包含温度和湿度（合成示例）：
+
+```json
+{
+  "sensor": "living_dht11",
+  "driver": "dht11",
+  "timestamp": "2026-01-01T12:00:00+00:00",
+  "values": {
+    "temperature_c": 25.0,
+    "humidity_percent": 50.0
+  }
+}
+```
 
 读取失败（`503`）时，响应体类似：
 
@@ -506,7 +626,7 @@ systemctl status sensor-nexus.service --no-pager -l
 }
 ```
 
-SPI 传感器的硬件元数据字段形如 `"interface": "spi"`、`"bus": 0`、`"chip_select": 0`、`"max_speed_hz": 1000000`、`"spi_mode": 0`（不含 `address`），其余状态与 `calibration` 字段与上例相同。
+SPI 传感器的硬件元数据字段形如 `"interface": "spi"`、`"bus": 0`、`"chip_select": 0`、`"max_speed_hz": 1000000`、`"spi_mode": 0`（不含 `address`）。DHT11（GPIO）传感器返回 `"interface": "gpio"`、`"gpio_chip": 0`、`"pin": 4`（不含 `bus` 与 `address`），其 `calibration` 中 `pressure_offset` 为 `0.0`、`altitude_m` 为 `null`。其余状态与 `calibration` 字段与上例相同。
 
 状态字段语义：
 
@@ -571,14 +691,14 @@ SPI 传感器的硬件元数据字段形如 `"interface": "spi"`、`"bus": 0`、
 
 ### 当前读数
 
-- 大号高对比数字与单位卡片（温度、湿度、气压，配置 `altitude_m` 后自动包含海平面气压；其他驱动数值字段也会自动生成卡片），卡片底部显示与上一次成功读数的差值。
-- 顶部显示传感器下拉框（多传感器时切换后当前读数、实时曲线、历史曲线同步切换；每个传感器的实时曲线在页面内存中各自独立保留）、硬件/落盘信息（I2C 显示地址与 `I²C <bus>`，SPI 显示 `SPI <bus>.<chip_select>`）、在线状态灯、最后更新时间和下次更新倒计时。
+- 大号高对比数字与单位卡片（温度、湿度、气压，配置 `altitude_m` 后自动包含海平面气压；其他驱动数值字段也会自动生成卡片；DHT11 只显示温度和湿度两张卡片，首次读数返回前也不会显示气压占位卡片），卡片底部显示与上一次成功读数的差值。
+- 顶部显示传感器下拉框（多传感器时切换后当前读数、实时曲线、历史曲线同步切换；每个传感器的实时曲线在页面内存中各自独立保留）、硬件/落盘信息（I2C 显示地址与 `I²C <bus>`，SPI 显示 `SPI <bus>.<chip_select>`，GPIO/DHT11 显示 `GPIO <gpio_chip>:<pin>`）、在线状态灯、最后更新时间和下次更新倒计时。
 - 某次读取失败或网络中断时显示醒目的错误横幅，保留并标注“最后已知值”，不会把数字清空闪烁；传感器恢复后自动恢复在线状态。
 
 ### 实时变化曲线
 
 - **默认每 5 秒更新一次**：通过 `/api/v1/readings` 轮询实时读数，在浏览器中累积成时间序列（仅保留在页面内存中，不写额外文件）。
-- **间隔可调**：下拉框支持 `1`、`2`、`5`（默认）、`10`、`15`、`30`、`60`、`300` 秒；提供“暂停/继续”按钮与“立即刷新”（暂停时手动刷新仍可读取一次而不恢复自动轮询）。
+- **间隔可调**：下拉框支持 `1`、`2`、`5`（默认）、`10`、`15`、`30`、`60`、`300` 秒；提供“暂停/继续”按钮与“立即刷新”（暂停时手动刷新仍可读取一次而不恢复自动轮询）。当 DHT11 的刷新间隔选为 `1` 秒或手动快速连续刷新时，驱动内部仍会按最小约 1.1 秒的采样间隔短暂等待后再测量，以保护传感器并保证每次返回新读数。
 - **时间窗口可调**：`5分`（5 分钟）、`15分`（默认）、`30分`、`1小时`、`2小时`；可通过指标胶囊按钮单独显示/隐藏某个物理量曲线。
 - 按指标拆分为独立 Y 轴的子图（避免 °C、%RH、hPa 量级差异压扁曲线），每张卡片显示当前值、最低/均值/最高；支持鼠标悬停、触屏滑动与键盘（方向键 / `Home` / `End` / `Esc`）查看精确时间与数值，断网或读数中断造成的长时间间隔不会用直线强行跨接连通。
 - 浏览器标签页切到后台时自动停止轮询（减少 I2C 占用与耗电），切回前台时立即刷新一次。
@@ -610,7 +730,7 @@ SPI 传感器的硬件元数据字段形如 `"interface": "spi"`、`"bus": 0`、
    {"sensor": "bme280", "driver": "bme280", "timestamp": "2026-01-01T12:00:00+00:00", "values": {"temperature_c": 25.0, "pressure_hpa": 1013.25, "humidity_percent": 50.0}}
    ```
 
-5. 周期落盘中某个传感器读取失败时，会向 stderr 打印错误，其他传感器仍照常写入。文件写入异常也会被后台循环捕获并记录到 stderr，并在下一周期继续尝试。
+5. 周期落盘中某个传感器读取失败时，会向 stderr 打印错误，其他传感器仍照常写入。文件写入异常也会被后台循环捕获并记录到 stderr，并在下一周期继续尝试。DHT11 的落盘记录与 HTTP 读数结构相同，`values` 仅含 `temperature_c` 和 `humidity_percent`，历史接口与历史曲线会按各传感器自身的指标键正常展示。
 
 运行注意事项：
 
@@ -640,7 +760,7 @@ sudo ./deploy/install.sh --start
 
 `install.sh` 必须以 root 身份运行，行为如下：
 
-1. 检查 `python3` 存在且 `import smbus2` 成功；如果缺少 `smbus2`，执行 `apt-get update` 并安装 `python3-smbus2`。同样检查 `spidev`（SPI 用），若缺失则用 apt 尝试安装 `python3-spidev`；若该包安装失败只打印警告、不中断安装，方便纯 I2C 环境部署（纯 I2C 用户也可手动 `sudo apt install python3-spidev` 或配置 SPI 前再装）。
+1. 检查 `python3` 存在且 `import smbus2` 成功；如果缺少 `smbus2`，执行 `apt-get update` 并安装 `python3-smbus2`。同样检查 `spidev`（SPI 用）与 `gpiod`（DHT11 GPIO 用），若缺失则用 apt 尝试安装 `python3-spidev` / `python3-libgpiod`；若这两个可选包安装失败只打印警告、不中断安装，方便纯 I2C 或纯 GPIO 环境部署（用户也可之后手动 `sudo apt install python3-spidev` 或 `sudo apt install python3-libgpiod`）。
 2. 将 `sensor_nexus/` 安装到 `/opt/sensor-nexus/`（替换 `/opt/sensor-nexus/sensor_nexus` 并清理 `__pycache__` 目录），如果源码中存在 `README.md` 也一并复制过去。
 3. **仅当** `/etc/sensor-nexus/config.json` 不存在时，才从 `config.example.json` 创建它。安装脚本绝不会覆盖或修改已有配置文件。
 4. 将 `deploy/sensor-nexus.service` 复制到 `/etc/systemd/system/sensor-nexus.service`（覆盖该单元文件），执行 `systemctl daemon-reload`，并 `enable` 该服务使其开机自启。`/etc/systemd/system/sensor-nexus.service.d/` 下的 drop-in 覆盖配置会原样保留。
@@ -676,7 +796,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now sensor-nexus
 ```
 
-手动部署同样需要先在系统 Python 环境中安装好 `python3-smbus2`（使用 SPI 时还需安装 `python3-spidev` 并在 `raspi-config` 中开启 SPI）。
+手动部署同样需要先在系统 Python 环境中安装好 `python3-smbus2`（使用 SPI 时还需安装 `python3-spidev` 并在 `raspi-config` 中开启 SPI；使用 DHT11 时还需安装 `python3-libgpiod`，无需开启 I2C/SPI）。
 
 ### 默认 systemd 单元行为
 
@@ -694,11 +814,11 @@ sudo systemctl enable --now sensor-nexus
 
 以 `root` 运行可以省去额外的权限配置，但也支持使用普通用户或专用服务账号运行。推荐使用 systemd drop-in，避免 `install.sh` 重新复制单元文件时覆盖你的改动：
 
-1. 把目标用户加入所需接口的组（I2C 用 `i2c` 组，SPI 用 `spi` 组），并确认 `/dev/i2c-1` 或 `/dev/spidev0.0`（你实际配置的总线设备）对相应组可访问：
+1. 把目标用户加入所需接口的组（I2C 用 `i2c` 组，SPI 用 `spi` 组，GPIO/DHT11 用 `gpio` 组），并确认 `/dev/i2c-1`、`/dev/spidev0.0` 或 `/dev/gpiochip0`（你实际配置的设备节点）对相应组可访问：
 
    ```bash
-   sudo usermod -aG i2c,spi <user>   # 只用一种接口时可只加一个组
-   ls -l /dev/i2c-* /dev/spidev*
+   sudo usermod -aG i2c,spi,gpio <user>   # 只用部分接口时只保留对应组
+   ls -l /dev/i2c-* /dev/spidev* /dev/gpiochip*
    ```
 
 2. 使用 `sudo systemctl edit sensor-nexus.service` 创建 drop-in：
@@ -707,11 +827,11 @@ sudo systemctl enable --now sensor-nexus
    [Service]
    User=<user>
    Group=<user>
-   SupplementaryGroups=i2c spi
+   SupplementaryGroups=i2c spi gpio
    ProtectHome=false
    ```
 
-   - `SupplementaryGroups` 确保服务无需交互式登录会话也能访问设备节点：`i2c` 对应 `/dev/i2c-*`，`spi` 对应 `/dev/spidev*`；只用其中一种接口时只保留对应组即可。
+   - `SupplementaryGroups` 确保服务无需交互式登录会话也能访问设备节点：`i2c` 对应 `/dev/i2c-*`，`spi` 对应 `/dev/spidev*`，`gpio` 对应 `/dev/gpiochip*`；只用其中一种或两种接口时只保留对应组即可。
    - 如果 `logging.file` 位于 `/home/...` 下，必须把 `ProtectHome` 设为 `false`；使用默认的 `ProtectHome=true` 时，即使文件系统权限看起来正确，systemd 也会让服务无法访问家目录。
 
 3. 如果 `logging.file` 放在 `/var/log` 下，请使用归属服务用户的专用子目录，而不是直接放在 root 所有的 `/var/log` 根目录中（以下示例使用 `<user>`）：
@@ -733,9 +853,9 @@ sudo systemctl enable --now sensor-nexus
 
 ## 本地测试与开发
 
-测试套件使用 Python 内置的 `unittest` 和内存模拟的 `SMBus` / `SpiDev` 对象，既不需要 `smbus2`、`spidev`，也不需要真实 I2C 或 SPI 硬件。由于包含子进程和超时测试，完整测试大约需要 5–10 秒。
+测试套件使用 Python 内置的 `unittest` 和内存模拟的 `SMBus` / `SpiDev` / `gpiod`（v1 与 v2 绑定）对象及合成脉冲时间戳，既不需要 `smbus2`、`spidev`、`gpiod`，也不需要真实 I2C、SPI、GPIO 硬件。由于包含子进程和超时测试，完整测试大约需要 5–15 秒。
 
-请在仓库根目录执行命令（测试以包形式导入 `tests.fake_smbus`）：
+请在仓库根目录执行命令（测试以包形式导入 `tests.fake_smbus` 等辅助模块）：
 
 ```bash
 # 完整测试套件
@@ -743,6 +863,7 @@ python3 -m unittest discover -v
 
 # 单个测试模块
 python3 -m unittest tests.test_bme280 -v
+python3 -m unittest tests.test_dht11 -v
 
 # 单个测试方法
 python3 -m unittest tests.test_bme280.BME280DriverTests.test_chip_id_mismatch_raises_and_closes_bus
@@ -754,7 +875,7 @@ python3 -m sensor_nexus --help
 python3 -m sensor_nexus --host 127.0.0.1 --port 0
 ```
 
-测试覆盖范围包括：BME280 寄存器初始化顺序（每个 forced 周期先写 `CTRL_HUM` 再写 `CTRL_MEAS`）、校准寄存器解析与符号扩展、Bosch 参考补偿向量（ADC `519888` → `25.08°C`）、forced 模式时序与超时、I2C 断线重连重试、SPI 控制字节读写位与突发长度（命令字节后紧跟数据、无额外 dummy 字节）、SPI 首次 dummy 读切换接口与芯片 ID 校验、SPI 模式/速率/片选参数校验与 SPI 断线重连、I2C/SPI 配置字段互斥与 CLI 覆盖/冲突规则、Magnus 湿度补偿与海平面气压公式、JSONL 追加与单传感器异常隔离、REST 路由/状态码/响应头、Web 静态资源与严格 CSP/内容长度 keep-alive、非 `/api/v1/` 路径保持 404、历史日志倒序分块读取/损坏行跳过/抽稀/截断标志、中英文案键一致性，以及严格/非严格启动与 SIGTERM 清理。
+测试覆盖范围包括：BME280 寄存器初始化顺序（每个 forced 周期先写 `CTRL_HUM` 再写 `CTRL_MEAS`）、校准寄存器解析与符号扩展、Bosch 参考补偿向量（ADC `519888` → `25.08°C`）、forced 模式时序与超时、I2C 断线重连重试、SPI 控制字节读写位与突发长度（命令字节后紧跟数据、无额外 dummy 字节）、SPI 首次 dummy 读切换接口与芯片 ID 校验、SPI 模式/速率/片选参数校验与 SPI 断线重连、I2C/SPI 配置字段互斥与 CLI 覆盖/冲突规则、DHT11 帧解码（小数位、负温编码、前导沿缺失、抖动、校验和/越界/模糊脉宽拒绝）、DHT11 `gpiod` 1.6 与 2.x 适配器行为（背靠背重请求、事件等待后才读取、行配置重配、上拉失败降级、`line_seqno` 溢出检测、资源释放幂等）、最小采样间隔与重试节奏、DHT11 配置与 GPIO 字段互斥、部分物理量 `Calibration.apply`、Magnus 湿度补偿与海平面气压公式、JSONL 追加与单传感器异常隔离、REST 路由/状态码/响应头、Web 静态资源与严格 CSP/内容长度 keep-alive、非 `/api/v1/` 路径保持 404、历史日志倒序分块读取/损坏行跳过/抽稀/截断标志、中英文案键一致性，以及严格/非严格启动与 SIGTERM 清理。
 
 仓库未配置 pytest、linter、格式化工具、类型检查器、Makefile 或 CI 工作流，请直接使用 `unittest`。
 
@@ -765,20 +886,22 @@ python3 -m sensor_nexus --host 127.0.0.1 --port 0
    - `_read_values(self) -> dict[str, float]`：执行一次新的测量，只返回校准后的物理量字段（**不要**包含 `timestamp`；`Sensor.read()` 会把它封装为 `{sensor, driver, timestamp, values}`）。按驱动需要应用校准。
    - `_describe_hardware(self) -> dict`：返回静态硬件元数据，例如 `bus` 和 `address`。该方法在持有 `self._lock` 时被调用，**不得执行 I/O**，也不得再次获取同一把不可重入锁。
    - 可选重写 `close(self)` 释放底层资源（基类默认是空实现且不自动加锁；如需加锁请注意 `self._lock` 不可重入），并可重写 `_describe_calibration(self) -> dict` 以在 `GET /api/v1/sensors` 中提供校准元数据。
-3. 在 `sensor_nexus/sensors/__init__.py` 的 `DRIVERS` 中注册类或工厂可调用对象。`create_sensor` 会以 `driver(cfg, bus_factory=bus_factory, spi_factory=spi_factory)` 形式调用它；`SensorConfig` 会自动校验 `driver in DRIVERS`。
+3. 在 `sensor_nexus/sensors/__init__.py` 的 `DRIVERS` 中注册类或工厂可调用对象。`create_sensor` 会以 `driver(cfg, **非 None 的工厂参数)` 形式调用它（从 `bus_factory`、`spi_factory`、`gpio_factory` 中筛选非 `None` 的参数传入）；`SensorConfig` 会自动校验 `driver in DRIVERS`。如需支持新接口类型或驱动专属顶层配置键（如 DHT11 的 `pin`、`gpio_chip`），还需同步更新 `config.py` 中的允许键集合、接口/字段互斥与参数校验，并更新 CLI 与 `sensors` 冲突检查。
 4. 遵守以下项目约束：
-   - 不要在模块顶层导入 `smbus2`、`spidev` 等第三方硬件库。应在默认总线工厂内延迟导入，并支持依赖注入（例如 `bus_factory`、`spi_factory` 参数），使测试无需硬件总线库或硬件也能运行。
+   - 不要在模块顶层导入 `smbus2`、`spidev`、`gpiod` 等第三方硬件库。应在默认工厂函数内延迟导入，并支持依赖注入（例如 `bus_factory`、`spi_factory`、`gpio_factory` 参数），使测试无需硬件库或真实硬件也能运行。
    - 在 `sensor_nexus/sensors/` 内仅在 `if TYPE_CHECKING:` 下导入 `SensorConfig`。`sensor_nexus/config.py` 在运行时从 `sensor_nexus.sensors` 导入 `DRIVERS`，运行时反向导入 `SensorConfig` 会造成循环导入。
    - 注意 `_read_values` 和 `_describe_hardware` 都是在持有 `self._lock` 的情况下被调用的。
-5. 使用模拟总线添加单元测试。只有当配置格式引入新的传感器级配置键时，才需要同步更新 `config.py` 的允许键集合和校验逻辑（驱动自定义参数也可放在已有的 `options` 字典中）。
+5. 使用模拟总线/模拟 GPIO 添加单元测试。若新传感器没有气压等物理量，确保其校准逻辑与 `Calibration.apply()` 一致，只返回该驱动实际输出的物理量键。
 
 ## 项目约定与实现要点
 
 - Web 界面直接挂在根路径 `/`（静态资源为 `/style.css`、`/app.js`），JSON 数据与历史接口为 `/api/v1/...` 路由；其他未匹配的 GET 路径返回 `404`，`POST`/`PUT`/`DELETE`/`PATCH` 返回 `405`。
-- 除访问硬件总线所需的延迟导入 `smbus2`（I2C）与 `spidev`（SPI）外，运行时依赖保持纯标准库（`pyproject.toml` 中 `dependencies = []`）；Web 前端也是纯原生 HTML/CSS/JS，不引用任何外部脚本、样式、字体或图表 CDN。
+- 除访问硬件所需的延迟导入 `smbus2`（I2C）、`spidev`（SPI）与 `gpiod`（GPIO）外，运行时依赖保持纯标准库（`pyproject.toml` 中 `dependencies = []`）；Web 前端也是纯原生 HTML/CSS/JS，不引用任何外部脚本、样式、字体或图表 CDN。
+- DHT11 使用 `python3-libgpiod`：自动识别 1.6.x 与 2.x API；v1 后端不可对事件请求调用 `set_direction_*`，必须在释放线路后背靠背立即以 `LINE_REQ_EV_BOTH_EDGES` 重新请求，且每次读取前先 `event_wait`；解码以约 80 µs 响应高脉冲为同步基准，容忍首下降沿缺失。DHT11 只输出 `temperature_c` 与 `humidity_percent`，且相邻两次启动信号间隔不小于约 1.1 s。
+- `Calibration.apply()` 只返回输入 `raw` 中实际存在的物理量键值（DHT11 不含 `pressure_hpa` 与 `pressure_sea_level_hpa`）；`Sensor.read()` 负责加上 `sensor`、`driver` 和 `timestamp` 封装。
 - BME280 forced 模式每个周期都先写 `CTRL_HUM` 再写 `CTRL_MEAS`；I/O 异常时关闭并重新打开总线重试一次，再失败则抛出 `SensorError`（I2C 与 SPI 行为一致）。
 - BME280 SPI 协议要点：写寄存器发送 `[reg & 0x7F, value]`；读寄存器单次 `xfer2([reg | 0x80] + [0x00] * n)` 并在一次片选拉低内完成，返回列表的第 `0` 字节是发送命令期间读到的无效字节、有效数据为 `resp[1:]`（BME280 在命令字节后**没有**额外 dummy 字节，这一点与 BMP3xx 不同）；每次 `xfer2` 之间片选释放拉高。打开 SPI 后先设好 `mode`/`max_speed_hz`/`bits_per_word = 8`，做一次 `CHIP_ID` dummy 读把芯片从默认 I2C 模式切到 SPI 模式，再读取并校验 `CHIP_ID == 0x60`。
-- `Calibration.apply()` 只返回物理量键值；`Sensor.read()` 负责加上 `sensor`、`driver` 和 `timestamp` 封装。
+
 - `DataLogger.start()` 在后台线程启动后立即记录一次，之后每隔 `interval_seconds` 记录；`record_once()` 使用 `_write_lock` 串行化写入。
 - SIGTERM 信号处理器在主线程抛出 `KeyboardInterrupt`，让 `serve_forever()` 正常退出并进入 `finally` 清理（停止落盘器、关闭 HTTP 服务、关闭传感器），避免在主线程信号处理器中调用 `server.shutdown()` 造成死锁。
 - 版本号同时位于 `pyproject.toml`（`project.version`）和 `sensor_nexus/__init__.py`（`__version__`）中，发布新版本时必须一起更新。

@@ -7,18 +7,19 @@ Type=simple
 WorkingDirectory=/opt/sensor-nexus
 ExecStart=/usr/bin/python3 -m sensor_nexus --config /etc/sensor-nexus/config.json
 
-# /dev/i2c-* on Raspberry Pi OS belongs to root:i2c (0660), and /dev/spidev* to root:spi (0660).
-# You may run as an unprivileged user that is in the "i2c" and/or "spi" groups:
-#   sudo usermod -aG i2c,spi sensor
+# /dev/i2c-* on Raspberry Pi OS belongs to root:i2c (0660), /dev/spidev* to root:spi (0660),
+# and /dev/gpiochip* to root:gpio (0660).
+# You may run as an unprivileged user that is in the corresponding groups:
+#   sudo usermod -aG i2c,spi,gpio sensor
 # and then set User/Group below with SupplementaryGroups for the interfaces you use.
 User=root
 Group=root
-#SupplementaryGroups=i2c spi
+#SupplementaryGroups=i2c spi gpio
 
 Restart=always
 RestartSec=5
 
-# Basic hardening; keep /dev/i2c-* and /dev/spidev* accessible.
+# Basic hardening; keep /dev/i2c-*, /dev/spidev* and /dev/gpiochip* accessible.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

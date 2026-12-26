@@ -25,7 +25,7 @@ class CLITests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("sensor-nexus 0.1.0", proc.stdout)
+        self.assertIn("sensor-nexus 0.2.0", proc.stdout)
 
     def test_invalid_config_exits_nonzero(self) -> None:
         proc = subprocess.run(
@@ -153,6 +153,134 @@ class CLITests(unittest.TestCase):
                 )
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("Error: invalid configuration", proc.stderr)
+
+    def test_dht11_cli_options_configure_default_sensor(self) -> None:
+        import contextlib
+        import io
+
+        from unittest import mock
+
+        from sensor_nexus.cli import main
+
+        from tests.fake_smbus import StubSensor
+
+        stub = StubSensor(
+            "dht11",
+            driver="dht11",
+            values={"temperature_c": 25.0, "humidity_percent": 50.0},
+        )
+        fake_server = mock.MagicMock()
+        fake_server.server_address = ("127.0.0.1", 12347)
+        fake_server.serve_forever.return_value = None
+        argv = [
+            "sensor-nexus",
+            "--driver",
+            "dht11",
+            "--pin",
+            "17",
+            "--gpio-chip",
+            "0",
+            "--port",
+            "0",
+        ]
+        with mock.patch("sys.argv", argv), mock.patch(
+            "sensor_nexus.cli.create_sensor", return_value=stub
+        ) as create_mock, mock.patch(
+            "sensor_nexus.cli.SensorNexusHTTPServer", return_value=fake_server
+        ), mock.patch("signal.signal"), contextlib.redirect_stderr(io.StringIO()):
+            main()
+
+        cfg_arg = create_mock.call_args[0][0]
+        self.assertEqual(cfg_arg.driver, "dht11")
+        self.assertEqual(cfg_arg.id, "dht11")
+        self.assertEqual(cfg_arg.interface, "gpio")
+        self.assertEqual(cfg_arg.pin, 17)
+        self.assertEqual(cfg_arg.gpio_chip, 0)
+        self.assertTrue(stub.closed)
+
+    def test_invalid_dht11_cli_options_exit_with_config_error(self) -> None:
+        for extra in (
+            ["--driver", "dht11"],
+            ["--pin", "4"],
+            ["--driver", "dht11", "--pin", "4", "--address", "0x77"],
+            ["--driver", "dht11", "--pin", "4", "--chip-select", "0"],
+            ["--interface", "gpio"],
+            ["--driver", "dht11", "--pin", "4", "--pressure-offset", "1.0"],
+        ):
+            with self.subTest(extra=extra):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "sensor_nexus", *extra],
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Error: invalid configuration", proc.stderr)
+
+    def test_dht11_non_strict_startup_without_hardware_serves_health_and_503(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-u",
+                "-m",
+                "sensor_nexus",
+                "--driver",
+                "dht11",
+                "--pin",
+                "4",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ],
+            cwd=PROJECT_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = ""
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                line = proc.stderr.readline()
+                if "listening on http://" in line:
+                    break
+                if proc.poll() is not None:
+                    rest = proc.stderr.read()
+                    self.fail(f"process exited early ({proc.returncode}): {line}{rest}")
+            self.assertIn("listening on http://", line, "server did not report bound address")
+            match = re.search(r"http://127\.0\.0\.1:(\d+)", line)
+            self.assertIsNotNone(match, line)
+            port = int(match.group(1))  # type: ignore[union-attr]
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/v1/health", timeout=5
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/v1/sensors/dht11", timeout=5
+                )
+            try:
+                self.assertEqual(ctx.exception.code, 503)
+                body = json.loads(ctx.exception.read().decode("utf-8"))
+                self.assertEqual(body["sensor"], "dht11")
+            finally:
+                ctx.exception.close()
+
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=5), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
     def test_lifecycle_startup_serves_and_stops_on_sigterm(self) -> None:
         proc = subprocess.Popen(

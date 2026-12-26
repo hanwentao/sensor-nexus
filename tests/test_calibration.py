@@ -74,6 +74,31 @@ class CalibrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Calibration(altitude_m=50000.0)
 
+    def test_temperature_humidity_only_raw_has_no_pressure_keys(self) -> None:
+        raw = {"temperature_c": 25.0, "humidity_percent": 50.0}
+        cal = Calibration(temp_offset=2.0, humidity_offset=3.0, pressure_offset=-9.0)
+        out = cal.apply(raw)
+        self.assertEqual(set(out), {"temperature_c", "humidity_percent"})
+        self.assertEqual(out["temperature_c"], 27.0)
+        self.assertNotEqual(out["humidity_percent"], 53.0)  # RH temp compensation
+
+        no_comp = Calibration(
+            temp_offset=2.0, humidity_offset=3.0, rh_temp_compensation=False
+        )
+        self.assertEqual(no_comp.apply(raw)["humidity_percent"], 53.0)
+
+    def test_temperature_humidity_only_disabled_calibration_and_clamp(self) -> None:
+        raw = {"temperature_c": 25.0, "humidity_percent": 98.0}
+        disabled = Calibration(temp_offset=5.0, humidity_offset=20.0, enabled=False)
+        self.assertEqual(disabled.apply(raw), raw)
+        clamped = Calibration(humidity_offset=20.0, rh_temp_compensation=False)
+        self.assertEqual(clamped.apply(raw)["humidity_percent"], 100.0)
+
+    def test_altitude_without_pressure_in_raw_is_omitted_safely(self) -> None:
+        cal = Calibration(altitude_m=100.0)
+        out = cal.apply({"temperature_c": 25.0, "humidity_percent": 50.0})
+        self.assertEqual(set(out), {"temperature_c", "humidity_percent"})
+
 
 if __name__ == "__main__":
     unittest.main()

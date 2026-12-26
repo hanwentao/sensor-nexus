@@ -1072,6 +1072,14 @@
     });
   }
 
+  function defaultMetricsForActiveSensor() {
+    const info = activeSensorInfo();
+    if (info && info.driver === "dht11") {
+      return ["temperature_c", "humidity_percent"];
+    }
+    return DEFAULT_METRICS.slice();
+  }
+
   function currentMetricKeys() {
     const reading = state.lastReadings[state.activeSensor];
     if (reading && reading.values && Object.keys(reading.values).length) {
@@ -1079,7 +1087,7 @@
         return typeof reading.values[k] === "number" && Number.isFinite(reading.values[k]);
       }));
     }
-    return DEFAULT_METRICS.slice();
+    return defaultMetricsForActiveSensor();
   }
 
   function sectionMetricKeys(kind) {
@@ -1245,6 +1253,9 @@
       if (info.interface === "spi") {
         const cs = typeof info.chip_select === "number" ? info.chip_select : 0;
         parts.push("SPI " + String(info.bus) + "." + String(cs));
+      } else if (info.interface === "gpio") {
+        const chip = typeof info.gpio_chip === "number" ? info.gpio_chip : 0;
+        if (typeof info.pin === "number") parts.push("GPIO " + String(chip) + ":" + String(info.pin));
       } else {
         if (info.address) parts.push(String(info.address));
         if (typeof info.bus === "number") parts.push("I²C " + info.bus);

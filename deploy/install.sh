@@ -69,6 +69,19 @@ if ! python3 -c "import spidev" >/dev/null 2>&1; then
   fi
 fi
 
+# gpiod (python3-libgpiod) is only needed for GPIO sensors (driver: "dht11"); warn only.
+if ! python3 -c "import gpiod" >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "gpiod not found; installing python3-libgpiod via apt (used for DHT11 GPIO sensors)..."
+    apt_update_once
+    if ! apt-get install -y python3-libgpiod; then
+      echo "WARNING: could not install python3-libgpiod via apt; install it (apt or pip) if using DHT11 sensors." >&2
+    fi
+  else
+    echo "NOTE: Python module 'gpiod' is not installed; it is only required for DHT11 GPIO sensors." >&2
+  fi
+fi
+
 echo "Installing package files into $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"
 rm -rf "$INSTALL_DIR/sensor_nexus"

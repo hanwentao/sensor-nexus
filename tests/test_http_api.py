@@ -97,6 +97,34 @@ class HTTPServerTests(unittest.TestCase):
         self.assertEqual(body["readings"], [])
         self.assertEqual(len(body["errors"]), 1)
 
+    def test_mixed_bme280_and_dht11_batch_and_single_readings(self) -> None:
+        bme = StubSensor(
+            "bme_indoor",
+            driver="bme280",
+            values={"temperature_c": 25.0, "humidity_percent": 50.0, "pressure_hpa": 1013.25},
+        )
+        dht = StubSensor(
+            "dht_indoor",
+            driver="dht11",
+            values={"temperature_c": 24.0, "humidity_percent": 48.0},
+        )
+        server = self._start_server([bme, dht])
+        status, body, _ = self._request(server, "/api/v1/readings")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["errors"], [])
+        by_id = {r["sensor"]: r for r in body["readings"]}
+        self.assertEqual(
+            by_id["dht_indoor"]["values"],
+            {"temperature_c": 24.0, "humidity_percent": 48.0},
+        )
+        self.assertNotIn("pressure_hpa", by_id["dht_indoor"]["values"])
+        self.assertIn("pressure_hpa", by_id["bme_indoor"]["values"])
+
+        status, body, _ = self._request(server, "/api/v1/sensors/dht_indoor")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["driver"], "dht11")
+        self.assertEqual(set(body["values"]), {"temperature_c", "humidity_percent"})
+
     def test_non_api_paths_not_found(self) -> None:
         # "/" serves the Web dashboard; other non-API paths remain 404.
         for path in ("/unknown", "/api/v2/readings"):

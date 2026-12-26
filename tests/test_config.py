@@ -271,5 +271,159 @@ class SPIConfigTests(unittest.TestCase):
                     load_config(config_path=path, **kwargs)
 
 
+class DHT11ConfigTests(unittest.TestCase):
+    def _write_json(self, data) -> str:
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_minimal_dht11_entry_defaults_interface_and_gpio_chip(self) -> None:
+        path = self._write_json(
+            {"sensors": [{"id": "dht1", "driver": "dht11", "pin": 4}]}
+        )
+        cfg = load_config(config_path=path)
+        s = cfg.sensors[0]
+        self.assertEqual(s.driver, "dht11")
+        self.assertEqual(s.interface, "gpio")
+        self.assertEqual(s.pin, 4)
+        self.assertEqual(s.gpio_chip, 0)
+        self.assertIsNone(s.bus)
+        self.assertIsNone(s.address)
+
+    def test_dht11_explicit_gpio_chip_and_mixed_bme280(self) -> None:
+        path = self._write_json(
+            {
+                "sensors": [
+                    {
+                        "id": "dht1",
+                        "driver": "dht11",
+                        "interface": "gpio",
+                        "pin": 17,
+                        "gpio_chip": 2,
+                        "calibration": {
+                            "temp_offset": 0.5,
+                            "humidity_offset": -1.5,
+                            "pressure_offset": 0.0,
+                            "altitude_m": None,
+                        },
+                    },
+                    {"id": "bme1", "driver": "bme280", "address": "0x76"},
+                ]
+            }
+        )
+        cfg = load_config(config_path=path)
+        dht, bme = cfg.sensors
+        self.assertEqual((dht.pin, dht.gpio_chip, dht.interface), (17, 2, "gpio"))
+        self.assertEqual(dht.calibration.temp_offset, 0.5)
+        self.assertEqual((bme.interface, bme.bus, bme.address), ("i2c", 1, 0x76))
+
+    def test_sensor_config_direct_dht11_without_interface(self) -> None:
+        from sensor_nexus.config import SensorConfig
+
+        sc = SensorConfig(id="d", driver="dht11", pin=22)
+        self.assertEqual(sc.interface, "gpio")
+        self.assertEqual(sc.gpio_chip, 0)
+        self.assertIsNone(sc.address)
+
+    def test_invalid_dht11_entries_rejected(self) -> None:
+        bad_entries = [
+            {"id": "d", "driver": "dht11"},  # missing pin
+            {"id": "d", "driver": "dht11", "pin": True},
+            {"id": "d", "driver": "dht11", "pin": 4.5},
+            {"id": "d", "driver": "dht11", "pin": "4"},
+            {"id": "d", "driver": "dht11", "pin": -1},
+            {"id": "d", "driver": "dht11", "pin": 1024},
+            {"id": "d", "driver": "dht11", "pin": 4, "gpio_chip": -1},
+            {"id": "d", "driver": "dht11", "pin": 4, "gpio_chip": True},
+            {"id": "d", "driver": "dht11", "pin": 4, "gpio_chip": 4.5},
+            {"id": "d", "driver": "dht11", "pin": 4, "interface": "i2c"},
+            {"id": "d", "driver": "dht11", "pin": 4, "interface": "spi"},
+            {"id": "d", "driver": "dht11", "pin": 4, "address": "0x77"},
+            {"id": "d", "driver": "dht11", "pin": 4, "bus": 0},
+            {"id": "d", "driver": "dht11", "pin": 4, "chip_select": 0},
+            {"id": "d", "driver": "dht11", "pin": 4, "max_speed_hz": 1_000_000},
+            {"id": "d", "driver": "dht11", "pin": 4, "spi_mode": 0},
+            {"id": "d", "driver": "dht11", "pin": 4, "pins": 4},  # typo unknown key
+            {
+                "id": "d",
+                "driver": "dht11",
+                "pin": 4,
+                "calibration": {"altitude_m": 100.0},
+            },
+            {
+                "id": "d",
+                "driver": "dht11",
+                "pin": 4,
+                "calibration": {"pressure_offset": -1.0},
+            },
+            {"id": "b", "driver": "bme280", "pin": 4},
+            {"id": "b", "driver": "bme280", "gpio_chip": 0},
+            {"id": "b", "driver": "bme280", "interface": "gpio", "pin": 4},
+        ]
+        for entry in bad_entries:
+            with self.subTest(entry=entry):
+                path = self._write_json({"sensors": [entry]})
+                with self.assertRaises(ValueError):
+                    load_config(config_path=path)
+
+    def test_implicit_default_dht11_via_driver_and_pin(self) -> None:
+        cfg = load_config(driver="dht11", pin=4)
+        s = cfg.sensors[0]
+        self.assertEqual(s.id, "dht11")
+        self.assertEqual(s.driver, "dht11")
+        self.assertEqual(s.interface, "gpio")
+        self.assertEqual(s.pin, 4)
+        self.assertEqual(s.gpio_chip, 0)
+        self.assertIsNone(s.bus)
+        self.assertIsNone(s.address)
+
+        s2 = load_config(
+            driver="dht11",
+            pin=17,
+            gpio_chip=1,
+            sensor_id="kitchen",
+            temp_offset=0.5,
+            humidity_offset=2.0,
+        ).sensors[0]
+        self.assertEqual((s2.id, s2.pin, s2.gpio_chip), ("kitchen", 17, 1))
+        self.assertEqual(s2.calibration.temp_offset, 0.5)
+
+    def test_invalid_implicit_dht11_and_pin_combinations(self) -> None:
+        bad_kwargs = [
+            {"driver": "dht11"},  # missing pin
+            {"pin": 4},  # pin on implicit BME280
+            {"gpio_chip": 0},  # gpio_chip on implicit BME280
+            {"interface": "gpio"},  # BME280 cannot use gpio interface
+            {"driver": "dht11", "pin": 4, "address": 0x77},
+            {"driver": "dht11", "pin": 4, "chip_select": 0},
+            {"driver": "dht11", "pin": 4, "max_speed_hz": 1000},
+            {"driver": "dht11", "pin": 4, "spi_mode": 0},
+            {"driver": "dht11", "pin": 4, "bus": 1},
+            {"driver": "dht11", "pin": 4, "interface": "i2c"},
+            {"driver": "unknown", "pin": 4},
+            {"driver": "dht11", "pin": 4, "pressure_offset": 1.0},
+            {"driver": "dht11", "pin": 4, "altitude": 100.0},
+        ]
+        for kwargs in bad_kwargs:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    load_config(**kwargs)
+
+    def test_new_cli_flags_conflict_with_sensors_list(self) -> None:
+        path = self._write_json(
+            {"sensors": [{"id": "d", "driver": "dht11", "pin": 4}]}
+        )
+        for kwargs in (
+            {"driver": "dht11"},
+            {"pin": 4},
+            {"gpio_chip": 0},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    load_config(config_path=path, **kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()

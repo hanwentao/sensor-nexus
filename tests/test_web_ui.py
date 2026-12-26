@@ -292,6 +292,42 @@ class WebAndHistoryHTTPTests(unittest.TestCase):
         self.assertIn("ts", point)
         self.assertEqual(point["values"]["temperature_c"], 25.0)
 
+    def test_dht11_datalogger_and_history_end_to_end_without_pressure(self) -> None:
+        path = os.path.join(self.tmpdir, "dht.jsonl")
+        dht = StubSensor(
+            "dht_room",
+            driver="dht11",
+            values={"temperature_c": 24.5, "humidity_percent": 55.0},
+        )
+        logger = DataLogger([dht], path, interval_seconds=3600)
+        logger.start()
+        try:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if os.path.exists(path) and os.path.getsize(path) > 0:
+                    break
+                time.sleep(0.02)
+        finally:
+            logger.stop()
+
+        server = self._start_server(sensors=[dht], log_file=path, log_interval=3600)
+        status, body, _ = self._request(
+            server, "/api/v1/history?sensor=dht_room&start=1700000000&end=2000000000"
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertIn("dht_room", data["series"])
+        values = data["series"]["dht_room"][0]["values"]
+        self.assertEqual(values, {"temperature_c": 24.5, "humidity_percent": 55.0})
+
+    def test_app_js_supports_gpio_metadata_and_dht11_default_metrics(self) -> None:
+        from pathlib import Path
+
+        js = (Path(__file__).resolve().parents[1] / "sensor_nexus" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('info.interface === "gpio"', js)
+        self.assertIn('info.driver === "dht11"', js)
+        self.assertIn('parts.push("GPIO "', js)
+
 
 class CLIWebIntegrationTests(unittest.TestCase):
     def test_cli_passes_logging_config_and_prints_web_ui_url(self) -> None:

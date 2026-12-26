@@ -11,7 +11,7 @@ from . import __version__
 from .config import AppConfig, load_config, parse_address
 from .datalogger import DataLogger
 from .http_server import SensorNexusHTTPServer
-from .sensors import create_sensor
+from .sensors import DRIVERS, create_sensor
 from .sensors.base import Sensor
 
 
@@ -37,6 +37,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit with an error at startup if any configured sensor cannot be read",
     )
     parser.add_argument(
+        "--driver",
+        choices=sorted(DRIVERS),
+        default=None,
+        help="driver for implicit default sensor (default: bme280; not for use with 'sensors' config)",
+    )
+    parser.add_argument(
         "--sensor-id",
         default=None,
         help="id of the implicit default sensor (default: bme280; not for use with 'sensors' config)",
@@ -55,9 +61,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--interface",
-        choices=("i2c", "spi"),
+        choices=("i2c", "spi", "gpio"),
         default=None,
-        help="bus interface for implicit default sensor (default: i2c)",
+        help="interface for implicit default sensor (default: i2c for bme280, gpio for dht11)",
+    )
+    parser.add_argument(
+        "--pin",
+        type=int,
+        default=None,
+        help="BCM GPIO line offset (pin number on gpiochip) for DHT11 (required with --driver dht11)",
+    )
+    parser.add_argument(
+        "--gpio-chip",
+        type=int,
+        default=None,
+        help="gpiochip index for DHT11, 0 means /dev/gpiochip0 (default: 0)",
     )
     parser.add_argument(
         "--chip-select",
@@ -128,6 +146,7 @@ def _app_config_from_args(args: argparse.Namespace) -> AppConfig:
             host=args.host,
             port=args.port,
             strict_startup=args.strict_startup,
+            driver=args.driver,
             sensor_id=args.sensor_id,
             bus=args.bus,
             address=args.address,
@@ -135,6 +154,8 @@ def _app_config_from_args(args: argparse.Namespace) -> AppConfig:
             chip_select=args.chip_select,
             max_speed_hz=args.max_speed_hz,
             spi_mode=args.spi_mode,
+            pin=args.pin,
+            gpio_chip=args.gpio_chip,
             temp_offset=args.temp_offset,
             pressure_offset=args.pressure_offset,
             humidity_offset=args.humidity_offset,

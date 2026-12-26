@@ -55,25 +55,44 @@ class Calibration:
             station_to_sea_level_hpa(1013.25, self.altitude_m)
 
     def apply(self, raw: dict[str, Any]) -> dict[str, float]:
-        if self.enabled:
-            temp_meas = float(raw["temperature_c"])
-            temp_true = temp_meas + self.temp_offset
-            humidity = float(raw["humidity_percent"])
-            if self.rh_temp_compensation and self.temp_offset != 0.0:
-                humidity = compensate_rh_for_temperature(humidity, temp_meas, temp_true)
-            humidity = min(max(humidity + self.humidity_offset, 0.0), 100.0)
-            pressure = float(raw["pressure_hpa"]) + self.pressure_offset
-        else:
-            temp_true = float(raw["temperature_c"])
-            humidity = float(raw["humidity_percent"])
-            pressure = float(raw["pressure_hpa"])
+        """Apply offsets/conversions to whichever metrics are present in ``raw``.
 
-        result = {
-            "temperature_c": round(temp_true, 2),
-            "pressure_hpa": round(pressure, 2),
-            "humidity_percent": round(humidity, 2),
-        }
-        if self.altitude_m is not None:
+        Sensors without barometric pressure (e.g. DHT11) omit ``pressure_hpa``;
+        pressure and sea-level pressure fields are then omitted from the result.
+        """
+        has_temp = "temperature_c" in raw
+        has_humidity = "humidity_percent" in raw
+        has_pressure = "pressure_hpa" in raw
+
+        temp_meas = float(raw["temperature_c"]) if has_temp else 0.0
+        temp_true = temp_meas + self.temp_offset if (self.enabled and has_temp) else temp_meas
+
+        humidity: float | None = None
+        if has_humidity:
+            humidity = float(raw["humidity_percent"])
+            if self.enabled:
+                if (
+                    self.rh_temp_compensation
+                    and self.temp_offset != 0.0
+                    and has_temp
+                ):
+                    humidity = compensate_rh_for_temperature(humidity, temp_meas, temp_true)
+                humidity = min(max(humidity + self.humidity_offset, 0.0), 100.0)
+
+        pressure: float | None = None
+        if has_pressure:
+            pressure = float(raw["pressure_hpa"])
+            if self.enabled:
+                pressure = pressure + self.pressure_offset
+
+        result: dict[str, float] = {}
+        if has_temp:
+            result["temperature_c"] = round(temp_true, 2)
+        if pressure is not None:
+            result["pressure_hpa"] = round(pressure, 2)
+        if humidity is not None:
+            result["humidity_percent"] = round(humidity, 2)
+        if pressure is not None and self.altitude_m is not None:
             result["pressure_sea_level_hpa"] = round(
                 station_to_sea_level_hpa(pressure, self.altitude_m), 2
             )
