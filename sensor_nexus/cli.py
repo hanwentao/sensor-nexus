@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sensor-id",
         default=None,
-        help="id of the implicit default sensor (default: bme280; not for use with 'sensors' config)",
+        help="id of the implicit default sensor (default: driver name; not for use with 'sensors' config)",
     )
     parser.add_argument(
         "--bus",
@@ -61,9 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--interface",
-        choices=("i2c", "spi", "gpio"),
+        choices=("i2c", "spi", "gpio", "w1"),
         default=None,
-        help="interface for implicit default sensor (default: i2c for bme280, gpio for dht11)",
+        help="interface for implicit default sensor (default: i2c for bme280, gpio for dht11, w1 for ds18b20)",
     )
     parser.add_argument(
         "--pin",
@@ -76,6 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="gpiochip index for DHT11, 0 means /dev/gpiochip0 (default: 0)",
+    )
+    parser.add_argument(
+        "--rom",
+        default=None,
+        help="1-Wire ROM ID for DS18B20 (e.g. 28-000000123456; optional if exactly one DS18B20 is on the bus)",
     )
     parser.add_argument(
         "--chip-select",
@@ -156,6 +161,7 @@ def _app_config_from_args(args: argparse.Namespace) -> AppConfig:
             spi_mode=args.spi_mode,
             pin=args.pin,
             gpio_chip=args.gpio_chip,
+            rom=args.rom,
             temp_offset=args.temp_offset,
             pressure_offset=args.pressure_offset,
             humidity_offset=args.humidity_offset,

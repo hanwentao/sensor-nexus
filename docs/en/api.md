@@ -74,6 +74,19 @@ A DHT11 sensor's `values` contain only temperature and humidity (synthetic examp
 }
 ```
 
+A DS18B20 sensor's `values` contain only temperature (synthetic example):
+
+```json
+{
+  "sensor": "pipe_temp",
+  "driver": "ds18b20",
+  "timestamp": "2026-01-01T12:00:00+00:00",
+  "values": {
+    "temperature_c": 25.06
+  }
+}
+```
+
 If reading fails (`503`), the body looks like:
 
 ```json
@@ -142,7 +155,7 @@ Each array element has the following structure (status fields reflect the most r
 }
 ```
 
-For an SPI sensor the hardware fields are `"interface": "spi"`, `"bus": 0`, `"chip_select": 0`, `"max_speed_hz": 1000000`, and `"spi_mode": 0` (no `"address"`). A DHT11 (GPIO) sensor returns `"interface": "gpio"`, `"gpio_chip": 0`, `"pin": 4` (no `"bus"` or `"address"`), with `"pressure_offset": 0.0` and `"altitude_m": null` in `calibration`. The other status and `calibration` fields are the same as above.
+For an SPI sensor the hardware fields are `"interface": "spi"`, `"bus": 0`, `"chip_select": 0`, `"max_speed_hz": 1000000`, and `"spi_mode": 0` (no `"address"`). A DHT11 (GPIO) sensor returns `"interface": "gpio"`, `"gpio_chip": 0`, `"pin": 4` (no `"bus"` or `"address"`), with `"pressure_offset": 0.0` and `"altitude_m": null` in `calibration`. A DS18B20 (1-Wire) sensor returns `"interface": "w1"`, `"rom": "28-000000123456"` (the auto-detected ROM from the latest successful read if `rom` is not configured, or `null` before any successful read), and `"w1_path": "/sys/bus/w1/devices"` (no `"bus"`, `"address"`, or `"pin"`), with `"pressure_offset": 0.0`, `"humidity_offset": 0.0`, and `"altitude_m": null` in `calibration`. The other status and `calibration` fields are the same as above.
 
 Status semantics:
 

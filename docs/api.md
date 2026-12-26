@@ -74,6 +74,19 @@ DHT11 传感器的 `values` 只包含温度和湿度（合成示例）：
 }
 ```
 
+DS18B20 传感器的 `values` 只包含温度（合成示例）：
+
+```json
+{
+  "sensor": "pipe_temp",
+  "driver": "ds18b20",
+  "timestamp": "2026-01-01T12:00:00+00:00",
+  "values": {
+    "temperature_c": 25.06
+  }
+}
+```
+
 读取失败（`503`）时，响应体类似：
 
 ```json
@@ -142,7 +155,7 @@ DHT11 传感器的 `values` 只包含温度和湿度（合成示例）：
 }
 ```
 
-SPI 传感器的硬件元数据字段形如 `"interface": "spi"`、`"bus": 0`、`"chip_select": 0`、`"max_speed_hz": 1000000`、`"spi_mode": 0`（不含 `address`）。DHT11（GPIO）传感器返回 `"interface": "gpio"`、`"gpio_chip": 0`、`"pin": 4`（不含 `bus` 与 `address`），其 `calibration` 中 `pressure_offset` 为 `0.0`、`altitude_m` 为 `null`。其余状态与 `calibration` 字段与上例相同。
+SPI 传感器的硬件元数据字段形如 `"interface": "spi"`、`"bus": 0`、`"chip_select": 0`、`"max_speed_hz": 1000000`、`"spi_mode": 0`（不含 `address`）。DHT11（GPIO）传感器返回 `"interface": "gpio"`、`"gpio_chip": 0`、`"pin": 4`（不含 `bus` 与 `address`），其 `calibration` 中 `pressure_offset` 为 `0.0`、`altitude_m` 为 `null`。DS18B20（1-Wire）传感器返回 `"interface": "w1"`、`"rom": "28-000000123456"`（未配置 `rom` 时为最近成功读取自动识别的 ROM，尚未成功读取过则为 `null`）和 `"w1_path": "/sys/bus/w1/devices"`（不含 `bus`、`address`、`pin`），其 `calibration` 中 `pressure_offset` 为 `0.0`、`humidity_offset` 为 `0.0`、`altitude_m` 为 `null`。其余状态与 `calibration` 字段与上例相同。
 
 状态字段语义：
 

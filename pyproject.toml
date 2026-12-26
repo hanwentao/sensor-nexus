@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sensor-nexus"
-version = "0.2.0"
+version = "0.3.0"
 description = "Lightweight sensor Web API service for Raspberry Pi and Linux devices"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,6 +14,7 @@ dependencies = []
 bme280 = ["smbus2>=0.4"]
 bme280-spi = ["spidev>=3.5"]
 dht11 = ["gpiod>=1.6"]
+ds18b20 = []
 dev = []
 
 [project.scripts]

@@ -7,11 +7,13 @@ from typing import Any, Callable
 from .base import Sensor, SensorError
 from .bme280 import BME280Sensor
 from .dht11 import DHT11Sensor
+from .ds18b20 import DS18B20Sensor
 
 # Map driver name -> factory(SensorConfig, **non-None injected factories) -> Sensor
 DRIVERS: dict[str, Callable[..., Sensor]] = {
     "bme280": BME280Sensor,
     "dht11": DHT11Sensor,
+    "ds18b20": DS18B20Sensor,
 }
 
 

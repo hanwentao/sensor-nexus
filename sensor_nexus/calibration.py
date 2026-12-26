@@ -57,7 +57,7 @@ class Calibration:
     def apply(self, raw: dict[str, Any]) -> dict[str, float]:
         """Apply offsets/conversions to whichever metrics are present in ``raw``.
 
-        Sensors without barometric pressure (e.g. DHT11) omit ``pressure_hpa``;
+        Sensors without barometric pressure (e.g. DHT11, DS18B20) omit ``pressure_hpa``;
         pressure and sea-level pressure fields are then omitted from the result.
         """
         has_temp = "temperature_c" in raw

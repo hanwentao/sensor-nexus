@@ -6,7 +6,7 @@
 
 ---
 
-以下命令都在项目根目录执行。开发和手动运行无需安装步骤，直接通过 `python3 -m sensor_nexus` 启动（要求 Python >= 3.10），但要与真实硬件通信必须先安装对应的硬件库（BME280 I2C 用 `smbus2`，BME280 SPI 用 `spidev`，DHT11 GPIO 用 `python3-libgpiod`）。
+以下命令都在项目根目录执行。开发和手动运行无需安装步骤，直接通过 `python3 -m sensor_nexus` 启动（要求 Python >= 3.10）。要与真实硬件通信，BME280 I2C、BME280 SPI、DHT11 GPIO 需分别安装对应的硬件库（`smbus2`、`spidev`、`python3-libgpiod`）；DS18B20 走内核 1-Wire sysfs（`w1_therm`），不需要 Python 硬件库，但必须先启用 `dtoverlay=w1-gpio` 并重启（见[硬件接线与系统准备](hardware.md)）。
 
 ## 1. 默认参数直接运行
 
@@ -55,6 +55,20 @@ python3 -m sensor_nexus \
 ```
 
 此时隐式默认传感器为 `id: "dht11"`、`driver: "dht11"`、`interface: "gpio"`（可显式写 `--interface gpio`），`pin` 必填，省略 `--gpio-chip` 时默认 `0`。只有默认 BME280 时仍保持原有默认参数不变。
+
+通过 1-Wire 连接隐式默认 DS18B20（前提是已在 `/boot/firmware/config.txt` 启用 `dtoverlay=w1-gpio` 并重启；以下 ROM 为格式示例，请换成 `ls /sys/bus/w1/devices/` 看到的实际目录名）：
+
+```bash
+# 指定 ROM（总线上有多颗 DS18B20 时必须指定）
+python3 -m sensor_nexus \
+  --driver ds18b20 --rom 28-000000123456 \
+  --host 0.0.0.0 --port 8000
+
+# 总线上只有一颗 DS18B20 时可省略 --rom 自动识别
+python3 -m sensor_nexus --driver ds18b20 --host 0.0.0.0 --port 8000
+```
+
+此时隐式默认传感器为 `id: "ds18b20"`、`driver: "ds18b20"`、`interface: "w1"`（可显式写 `--interface w1`），`bus`、`address`、`pin`、`gpio_chip` 均不可传。DS18B20 只输出 `temperature_c`，因此只能使用 `--temp-offset` 做温度校准，不能传非零 `--pressure-offset`、非零 `--humidity-offset` 或 `--altitude`。
 
 也可以用扁平校准 JSON 文件代替逐个偏移量参数：
 

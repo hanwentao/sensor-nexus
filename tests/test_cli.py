@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -25,7 +26,7 @@ class CLITests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("sensor-nexus 0.2.0", proc.stdout)
+        self.assertIn("sensor-nexus 0.3.0", proc.stdout)
 
     def test_invalid_config_exits_nonzero(self) -> None:
         proc = subprocess.run(
@@ -281,6 +282,155 @@ class CLITests(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
+
+    def test_ds18b20_cli_options_configure_default_sensor(self) -> None:
+        import contextlib
+        import io
+
+        from unittest import mock
+
+        from sensor_nexus.cli import main
+
+        from tests.fake_smbus import StubSensor
+
+        stub = StubSensor(
+            "ds18b20",
+            driver="ds18b20",
+            values={"temperature_c": 25.0},
+        )
+        fake_server = mock.MagicMock()
+        fake_server.server_address = ("127.0.0.1", 12348)
+        fake_server.serve_forever.return_value = None
+        argv = [
+            "sensor-nexus",
+            "--driver",
+            "ds18b20",
+            "--rom",
+            "28-000000123456",
+            "--temp-offset",
+            "0.5",
+            "--port",
+            "0",
+        ]
+        with mock.patch("sys.argv", argv), mock.patch(
+            "sensor_nexus.cli.create_sensor", return_value=stub
+        ) as create_mock, mock.patch(
+            "sensor_nexus.cli.SensorNexusHTTPServer", return_value=fake_server
+        ), mock.patch("signal.signal"), contextlib.redirect_stderr(io.StringIO()):
+            main()
+
+        cfg_arg = create_mock.call_args[0][0]
+        self.assertEqual(cfg_arg.driver, "ds18b20")
+        self.assertEqual(cfg_arg.id, "ds18b20")
+        self.assertEqual(cfg_arg.interface, "w1")
+        self.assertEqual(cfg_arg.rom, "28-000000123456")
+        self.assertIsNone(cfg_arg.bus)
+        self.assertIsNone(cfg_arg.address)
+        self.assertEqual(cfg_arg.calibration.temp_offset, 0.5)
+        self.assertTrue(stub.closed)
+
+    def test_invalid_ds18b20_cli_options_exit_with_config_error(self) -> None:
+        for extra in (
+            ["--rom", "28-000000123456"],
+            ["--driver", "ds18b20", "--interface", "i2c"],
+            ["--driver", "ds18b20", "--address", "0x77"],
+            ["--driver", "ds18b20", "--bus", "1"],
+            ["--driver", "ds18b20", "--pin", "4"],
+            ["--driver", "ds18b20", "--gpio-chip", "0"],
+            ["--driver", "ds18b20", "--chip-select", "0"],
+            ["--driver", "ds18b20", "--rom", "10-000000123456"],
+            ["--driver", "ds18b20", "--humidity-offset", "1.0"],
+            ["--driver", "ds18b20", "--pressure-offset", "1.0"],
+            ["--driver", "ds18b20", "--altitude", "100.0"],
+        ):
+            with self.subTest(extra=extra):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "sensor_nexus", *extra],
+                    cwd=PROJECT_ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Error: invalid configuration", proc.stderr)
+
+    def test_ds18b20_non_strict_startup_without_hardware_serves_health_and_503(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "ds18b20.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "server": {"host": "127.0.0.1", "port": 0},
+                        "sensors": [
+                            {
+                                "id": "probe1",
+                                "driver": "ds18b20",
+                                "rom": "28-000000000000",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    "-m",
+                    "sensor_nexus",
+                    "--config",
+                    cfg_path,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                ],
+                cwd=PROJECT_ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                line = ""
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    line = proc.stderr.readline()
+                    if "listening on http://" in line:
+                        break
+                    if proc.poll() is not None:
+                        rest = proc.stderr.read()
+                        self.fail(f"process exited early ({proc.returncode}): {line}{rest}")
+                self.assertIn("listening on http://", line, "server did not report bound address")
+                match = re.search(r"http://127\.0\.0\.1:(\d+)", line)
+                self.assertIsNotNone(match, line)
+                port = int(match.group(1))  # type: ignore[union-attr]
+
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/v1/health", timeout=5
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/api/v1/sensors/probe1", timeout=5
+                    )
+                try:
+                    self.assertEqual(ctx.exception.code, 503)
+                    body = json.loads(ctx.exception.read().decode("utf-8"))
+                    self.assertEqual(body["sensor"], "probe1")
+                finally:
+                    ctx.exception.close()
+
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
     def test_lifecycle_startup_serves_and_stops_on_sigterm(self) -> None:
         proc = subprocess.Popen(

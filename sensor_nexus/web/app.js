@@ -1077,6 +1077,9 @@
     if (info && info.driver === "dht11") {
       return ["temperature_c", "humidity_percent"];
     }
+    if (info && info.driver === "ds18b20") {
+      return ["temperature_c"];
+    }
     return DEFAULT_METRICS.slice();
   }
 
@@ -1256,6 +1259,9 @@
       } else if (info.interface === "gpio") {
         const chip = typeof info.gpio_chip === "number" ? info.gpio_chip : 0;
         if (typeof info.pin === "number") parts.push("GPIO " + String(chip) + ":" + String(info.pin));
+      } else if (info.interface === "w1") {
+        parts.push("1-Wire");
+        if (info.rom) parts.push(String(info.rom));
       } else {
         if (info.address) parts.push(String(info.address));
         if (typeof info.bus === "number") parts.push("I²C " + info.bus);

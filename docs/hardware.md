@@ -8,7 +8,7 @@
 
 ## 驱动工作特性
 
-以下详细特性分别对应内置的 BME280 与 DHT11 驱动；硬件接线和系统依赖见后文。
+以下详细特性分别对应内置的 BME280、DHT11 与 DS18B20 驱动；硬件接线和系统依赖见后文。
 
 ### BME280 驱动（I2C / SPI）
 
@@ -17,6 +17,14 @@ forced 模式按需实时测量、芯片 ID（`0x60`）校验、Bosch 官方浮�
 ### DHT11 驱动（GPIO）
 
 18 ms 起始低电平触发测量，基于内核边沿时间戳解码（不依赖用户态逐位轮询计时）；自动兼容 `python3-libgpiod` 1.6.x（Bookworm 默认，输出后背靠背释放并重新请求边沿监听）与 2.x（`LineSettings` + `reconfigure_lines` 原地重配，不释放线路）。按约 80 µs 响应高脉冲同步（兼容漏掉响应低电平首下降沿的情况），校验位时序、校验和与温湿度范围，支持小数位非零的新版 DHT11 与负温度编码。每次 `read()` 都发起新测量，强制相邻启动信号间隔至少约 1.1 s，失败自动关闭句柄重开并最多尝试 4 次，仍失败抛出 `SensorError`。
+
+### DS18B20 驱动（1-Wire，接口 `w1`）
+
+通过 Linux 内核 1-Wire 子系统（`dtoverlay=w1-gpio` + `w1-gpio` + `w1_therm` 内核模块）暴露的 sysfs 文件 `/sys/bus/w1/devices/<rom>/w1_slave` 读取温度，**只使用 Python 标准库**，不依赖 `smbus2`、`spidev` 或 `gpiod`。每次读取 `w1_slave` 时由内核发起一次新的温度转换并等待转换完成（默认 12 位分辨率下最长约 750 ms，属正常现象），因此读取由内核完成精确 1-Wire 时序，不受用户态调度抖动影响。
+
+驱动解析两行 `w1_slave` 内容，同时校验内核报告的 `crc=.. YES` 状态、第 2 行 9 字节暂存器（scratchpad）的 Maxim/Dallas CRC-8，以及 `-55`–`125` °C 的 DS18B20 测温范围；`t=85000`（85.0 °C，芯片上电复位默认值，代表转换未完成或供电中断复位）被视为无效读数。任何解析、CRC、范围或文件读取失败都会按 `0.2` s 间隔重试，最多尝试 3 次，仍失败抛出 `SensorError`。每次读取即用即关文件句柄，访问由互斥锁保护，支持多线程 HTTP 请求。
+
+配置中的 `rom` 用来指定具体哪一颗 DS18B20（sysfs 目录名形如 `28-xxxxxxxxxxxx`，`28` 是 DS18B20 家族码，后 12 位十六进制是出厂唯一序列号；也接受 12 位纯十六进制序列号或以 `28` 开头的 16 位完整 64 位 ROM 码，统一规范化为小写 `28-xxxxxxxxxxxx`）。省略 `rom` 时，只有当 1-Wire 总线上**恰好只有一颗** `28-*` 设备时才会自动选用它；若有多颗则报错并列出全部可用 ROM，提示显式填写 `rom`。
 
 ## 接线（3.3V 电平）
 
@@ -64,6 +72,27 @@ BME280 的 I2C 与 SPI 使用芯片上不同的引脚功能，同一颗 BME280 �
 - **避开已占用或特殊功能的引脚**：若同时使用 I2C，GPIO2/GPIO3（Pin 3/Pin 5）已被占用，不要再分配给 DHT11；同样避免与 SPI、UART 或其他服务使用的引脚冲突。也不要对同一引脚启用内核 `dtoverlay=dht11` overlay——内核驱动会独占该 GPIO 并导致本服务报 `Device or resource busy`。
 - 驱动通过内部上拉标志尝试启用片内上拉（不支持时自动降级），但片内上拉阻值较大（约几十 kΩ），长线或高干扰环境下仍应使用外部 4.7kΩ–10kΩ 上拉并保持连线尽量短。
 
+### DS18B20 接线（1-Wire，3.3V）
+
+以常见的 TO-92 直插封装 DS18B20 接在默认 1-Wire 引脚 BCM GPIO4（物理 Pin 7）上为例。TO-92 封装引脚编号方法：**芯片印字面朝向自己、引脚朝下**，从左到右依次是 1 脚 GND、2 脚 DQ（数据）、3 脚 VDD。
+
+| DS18B20 引脚 | 树莓派物理引脚 | 说明 |
+|---|---|---|
+| VDD（芯片 3 脚，电源正） | Pin 1（3.3V） | 推荐普通三线供电（3.3V），不要接到 5V |
+| DQ / DATA（芯片 2 脚，数据） | Pin 7（BCM GPIO4，默认 1-Wire 引脚） | 同时通过 **4.7kΩ 上拉电阻接到 3.3V**；若 overlay 指定了 `gpiopin=N`，则接对应的 BCM GPIO |
+| GND（芯片 1 脚，电源地） | Pin 6（GND） | 地 |
+
+防水探头（三根或四根线引出）常见颜色为红线 VDD、黑线 GND、黄线（部分厂家为白线或蓝线）DATA，不同厂家配色可能不同，请以供应商规格书或万用表测量为准，不要仅凭颜色盲接。
+
+接线与使用要点：
+
+- **必须启用 `dtoverlay=w1-gpio`（与 DHT11 正好相反）**：DS18B20 由内核 `w1-gpio` 驱动负责 1-Wire 时序，引脚由设备树 overlay 决定（默认 BCM GPIO4，可用 `dtoverlay=w1-gpio,gpiopin=23` 等改成其他 BCM 引脚），所以 JSON 配置里**不写** `pin`、`gpio_chip` 或 `bus`，只用 `rom` 选择器件。注意区分：DHT11 **禁止**加载 `dtoverlay=dht11`，而 DS18B20 **必须**加载 `dtoverlay=w1-gpio`。
+- **4.7kΩ 上拉到 3.3V**：1-Wire 是开漏总线，DQ 必须通过 4.7kΩ 电阻上拉到 **3.3V**。树莓派 GPIO 内部上拉约几十 kΩ，对 1-Wire 太弱，不要省略外部 4.7kΩ 电阻。严禁把 DQ 上拉到 5V 接入树莓派 GPIO（不耐 5V），因此 VDD 也建议接 3.3V。
+- **同一 1-Wire 总线可并联多颗 DS18B20**：所有 DS18B20 的 VDD 并联接 3.3V、GND 并联接 GND、DQ 并联接同一个 1-Wire GPIO；整条总线**只保留一个** 4.7kΩ 上拉电阻到 3.3V（不要每颗各加一个，否则并联后上拉过强）。每颗芯片有唯一 ROM，用 `ls /sys/bus/w1/devices/` 查看各 `28-*` 目录名后，在配置中为每个实例写不同的 `rom`。
+- **推荐普通供电而非寄生供电**：寄生供电（把 VDD 与 GND 短接）在温度转换大电流期间容易掉电复位，导致读出 `85.0` °C 或 CRC 错误，本驱动会将其判为读取失败并重试。请直接接 3.3V VDD 供电。
+- **不要与 DHT11 或其他外设共用同一 GPIO**：如果同时接了 DHT11 和 DS18B20，不要让两者接同一个 BCM 引脚（DHT11 的 GPIO 用户态时序与内核 1-Wire 总线会互相干扰）。例如让 DS18B20 用 `dtoverlay=w1-gpio` 默认的 GPIO4（Pin 7），DHT11 接 BCM GPIO17（Pin 11）等其他空闲引脚；同时避开 I2C（GPIO2/3）、SPI（GPIO8–11）和 UART 已占用的引脚。
+- **读取延迟**：内核每次读 `w1_slave` 都会触发一次真实转换并等待完成，12 位默认分辨率下单次读取最长约 0.75 s（9/10/11 位分辨率分别约 94/188/375 ms）。因此 DS18B20 的 HTTP 读数请求耗时约零点几秒是正常的；同一条总线上挂很多颗 DS18B20 时，`/api/v1/readings` 会依次读取，总耗时会随颗数累加，Web 仪表盘刷新间隔建议设为 2–10 s 或更长（默认 5 s 通常合适）。
+
 ## 开启总线并安装依赖
 
 I2C 在 Raspberry Pi OS 上执行：
@@ -102,7 +131,29 @@ gpioinfo                         # 查看线路占用状态，避免选用已被
 
 不同机型上树莓派排针 GPIO 对应的 gpiochip 编号可能不同（例如树莓派 5 使用 RP1 芯片），请用 `gpiodetect` / `gpioinfo` 核对 GPIO 线路所在的芯片编号，并在配置中用 `gpio_chip`（默认 `0`，对应 `/dev/gpiochip0`）指定。
 
-运行时代码只使用标准库，`smbus2`（I2C）、`spidev`（SPI）与 `gpiod`（GPIO）分别在首次打开对应传感器硬件时延迟导入。在 Raspberry Pi OS 上按上文用 apt 安装即可；在使用 pip 的环境中，也可通过可选依赖安装：BME280 用 `pip install '.[bme280]'`（`smbus2>=0.4`）与 `pip install '.[bme280-spi]'`（`spidev>=3.5`），DHT11 用 `pip install '.[dht11]'`（`gpiod>=1.6`）。注意 pip 安装 `gpiod` 会从源码编译扩展，需要系统已安装 `libgpiod-dev` 与 Python 头文件，因此在树莓派上优先推荐 apt 的 `python3-libgpiod`。
+DS18B20 使用内核 1-Wire 总线驱动，**必须**在启动配置中启用 `w1-gpio` 设备树 overlay 并重启，不需要安装任何 Python 硬件库：
+
+1. 用 `sudoedit` 编辑 `/boot/firmware/config.txt`（Raspberry Pi OS Bookworm/Trixie；较老的 Bullseye 为 `/boot/config.txt`），在文件末尾（或 `[all]` 段落下）加入：
+
+   ```ini
+   dtoverlay=w1-gpio
+   # 若默认 GPIO4 被占用，可指定其他 BCM 引脚（例如 GPIO23）：
+   # dtoverlay=w1-gpio,gpiopin=23
+   ```
+
+   部分系统也可通过 `sudo raspi-config` 的 Interface Options（接口选项）中的 1-Wire 项开启；无论用哪种方式，最终效果都是写入 `dtoverlay=w1-gpio`。
+2. 保存后执行 `sudo reboot` 重启（设备树 overlay 只有在启动加载阶段生效，仅 `modprobe` 不能让未声明 overlay 的引脚映射生效）。
+3. 重启后确认内核模块与 sysfs 设备目录出现：
+
+   ```bash
+   lsmod | grep -E 'w1|wire'            # 应能看到 w1_gpio、w1_therm、wire
+   ls -l /sys/bus/w1/devices/           # 应出现 w1_bus_master1 和 28-xxxxxxxxxxxx 目录
+   cat /sys/bus/w1/devices/28-*/w1_slave
+   ```
+
+   `w1_bus_master1` 是 1-Wire 总线控制器目录，每颗在线且被枚举到的 DS18B20 对应一个 `28-` 开头的子目录（例如 `28-000000123456`，仅作格式示例）。把该目录名填入传感器的 `rom` 即可固定绑定到某一颗物理传感器。如果 `/sys/bus/w1/devices/` 不存在，先检查 `/boot/firmware/config.txt` 是否已生效并重启；若有 `28-*` 目录但偶发 CRC 报错，重点检查 4.7kΩ 上拉、供电和接线长度。
+
+运行时代码只使用标准库，`smbus2`（I2C）、`spidev`（SPI）与 `gpiod`（GPIO）分别在首次打开对应传感器硬件时延迟导入，DS18B20 直接读取 sysfs 不需要第三方包。在 Raspberry Pi OS 上按上文用 apt 安装即可；在使用 pip 的环境中，也可通过可选依赖安装：BME280 用 `pip install '.[bme280]'`（`smbus2>=0.4`）与 `pip install '.[bme280-spi]'`（`spidev>=3.5`），DHT11 用 `pip install '.[dht11]'`（`gpiod>=1.6`），DS18B20 对应的可选依赖组为 `ds18b20`（空列表，无额外依赖，也可直接运行无需安装）。注意 pip 安装 `gpiod` 会从源码编译扩展，需要系统已安装 `libgpiod-dev` 与 Python 头文件，因此在树莓派上优先推荐 apt 的 `python3-libgpiod`。
 
 ## 非 root 运行权限
 
@@ -111,12 +162,13 @@ gpioinfo                         # 查看线路占用状态，避免选用已被
 - I2C：`/dev/i2c-*` 通常归属 `root:i2c`（`0660`），用户需在 `i2c` 组。
 - SPI：`/dev/spidev*` 通常归属 `root:spi`（`0660`），用户需在 `spi` 组（注意它与 I2C 的 `i2c` 是不同的组）。
 - GPIO（DHT11）：`/dev/gpiochip*` 通常归属 `root:gpio`（`0660`），用户需在 `gpio` 组。
+- 1-Wire（DS18B20）：读取的是 sysfs 文件 `/sys/bus/w1/devices/28-*/w1_slave`，默认权限为 `0444`（所有用户可读），**不需要**把用户加入任何额外组，也不需要配置 `SupplementaryGroups`（只要配置了 `logging.file` 时该用户有日志文件写权限即可）。
 
 ```bash
 sudo usermod -aG i2c <user>       # 仅 I2C
 sudo usermod -aG spi <user>       # 仅 SPI
 sudo usermod -aG gpio <user>      # 仅 GPIO（DHT11）
-# 或同时使用多种接口（按需组合）：
+# 或同时使用多种接口（按需组合，DS18B20 无需附加组）：
 sudo usermod -aG i2c,spi,gpio <user>
 ```
 

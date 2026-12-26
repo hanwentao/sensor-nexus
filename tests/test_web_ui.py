@@ -328,6 +328,14 @@ class WebAndHistoryHTTPTests(unittest.TestCase):
         self.assertIn('info.driver === "dht11"', js)
         self.assertIn('parts.push("GPIO "', js)
 
+    def test_app_js_supports_w1_metadata_and_ds18b20_default_metrics(self) -> None:
+        from pathlib import Path
+
+        js = (Path(__file__).resolve().parents[1] / "sensor_nexus" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('info.interface === "w1"', js)
+        self.assertIn('info.driver === "ds18b20"', js)
+        self.assertIn('parts.push("1-Wire")', js)
+
 
 class CLIWebIntegrationTests(unittest.TestCase):
     def test_cli_passes_logging_config_and_prints_web_ui_url(self) -> None:

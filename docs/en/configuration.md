@@ -55,7 +55,7 @@ Unknown keys inside `server`, `logging`, each `sensors[i]` entry, each `calibrat
 
 - With `strict_startup: true`, after constructing sensor objects the process checks them sequentially with `read()`, stopping at the first failure. If any sensor fails, all created sensors are closed, `Error: sensor startup check failed: ...` is written, and the process exits with status `1` before serving HTTP.
 - With `strict_startup: false` (the default), the same startup warm-up `read()` is still attempted for each sensor so initial status is populated. Failures only print a `Warning: sensor '<id>' not readable at startup: ...` line to stderr. The HTTP server still starts, and subsequent requests attempt fresh reads.
-- Runtime retry behavior is independent of `strict_startup`: the BME280 driver closes and reopens the bus and retries once on read errors, and endpoints return `503` while a sensor remains unreadable. Once the hardware recovers, subsequent requests succeed without restarting the service.
+- Runtime retry behavior is independent of `strict_startup`: the BME280 driver closes and reopens the bus and retries once on read errors, DHT11 tries up to 4 times paced by its minimum sampling interval, and DS18B20 tries up to 3 times on CRC/parse/power-on-reset readings; endpoints return `503` while a sensor remains unreadable. Once the hardware recovers, subsequent requests succeed without restarting the service.
 - `strict_startup` only controls startup sensor read checks. It does **not** make configuration errors, HTTP port bind failures, or data-logger file open/permission errors non-fatal; those always abort startup.
 
 Under systemd with `Restart=always` and `RestartSec=5` (the defaults in this repository), `strict_startup: true` plus an unreadable sensor causes the service to exit and be restarted every 5 seconds until the sensor becomes readable. With `strict_startup: false`, the HTTP API stays up and exposes health/status endpoints while sensor-reading endpoints report failures.
@@ -75,31 +75,33 @@ Logging startup behavior:
 
 ## `sensors` array elements
 
-mix multiple BME280 (different I2C buses/addresses or SPI buses/chip-selects) and DHT11 (different GPIO pins or gpiochips) in one config across I2C, SPI, and GPIO, each with its own `id`, calibration parameters, and `log_enabled` flag.
+Mix multiple BME280 (different I2C buses/addresses or SPI buses/chip-selects), DHT11 (different GPIO pins or gpiochips), and DS18B20 (different `rom` IDs on the same or different 1-Wire buses) in one config across I2C, SPI, GPIO, and 1-Wire (`w1`), each with its own `id`, calibration parameters, and `log_enabled` flag.
 
 `sensors`, when present, must be a non-empty array with unique `id` values. Each element supports:
 
 | Field | Type / default | Description |
 |---|---|---|
 | `id` | string, required | Instance identifier matching `^[A-Za-z0-9_-]+$`; used in URLs and JSON output |
-| `driver` | string, `"bme280"` | Driver name; must be registered in `sensor_nexus.sensors.DRIVERS` (`"bme280"` or `"dht11"`) |
-| `interface` | string; defaults to `"i2c"` for `bme280`, `"gpio"` for `dht11` | Interface: `"i2c"`, `"spi"`, or `"gpio"`. `bme280` allows only `"i2c"`/`"spi"` and `dht11` allows only `"gpio"`; mismatches raise `ValueError` |
-| `bus` | integer, `1` for I2C, `0` for SPI | Bus number `>= 0`: maps to `/dev/i2c-<bus>` for I2C and the bus part of `/dev/spidev<bus>.<chip_select>` for SPI. Defaults to `1` (I2C) or `0` (SPI) when omitted. **Not used for `gpio`**: setting `bus` explicitly with `interface: "gpio"` is rejected |
-| `address` | string or integer, `"0x77"` | I2C slave address in range `0x03`–`0x77` as a hex string (`"0x76"`), decimal integer (`118`), or decimal string (`"118"`); booleans are rejected. **I2C only**: specifying `address` explicitly with `interface: "spi"` or `"gpio"` is rejected |
+| `driver` | string, `"bme280"` | Driver name; must be registered in `sensor_nexus.sensors.DRIVERS` (`"bme280"`, `"dht11"`, or `"ds18b20"`) |
+| `interface` | string; defaults to `"i2c"` for `bme280`, `"gpio"` for `dht11`, `"w1"` for `ds18b20` | Interface: `"i2c"`, `"spi"`, `"gpio"`, or `"w1"`. `bme280` allows only `"i2c"`/`"spi"`, `dht11` allows only `"gpio"`, and `ds18b20` allows only `"w1"`; mismatches raise `ValueError` |
+| `bus` | integer, `1` for I2C, `0` for SPI | Bus number `>= 0`: maps to `/dev/i2c-<bus>` for I2C and the bus part of `/dev/spidev<bus>.<chip_select>` for SPI. Defaults to `1` (I2C) or `0` (SPI) when omitted. **Not used for `gpio` or `w1`**: specifying `bus` explicitly (including explicit `null`) with either of those interfaces in JSON is rejected |
+| `address` | string or integer, `"0x77"` | I2C slave address in range `0x03`–`0x77` as a hex string (`"0x76"`), decimal integer (`118`), or decimal string (`"118"`); booleans are rejected. **I2C only**: specifying `address` explicitly with `interface: "spi"`, `"gpio"`, or `"w1"` is rejected |
 | `chip_select` | integer, `0` for SPI | SPI chip-select (device) number in range `0`–`255` — the `<chip_select>` in `/dev/spidev<bus>.<chip_select>` (CE0 -> `0`, CE1 -> `1`). **Only settable with `interface: "spi"`** |
 | `max_speed_hz` | integer, `1000000` | SPI clock in Hz, range `1`–`10000000` (BME280 maximum SPI clock is 10 MHz). **Only settable with `interface: "spi"`** |
 | `spi_mode` | integer, `0` | SPI mode: `0` (CPOL=0, CPHA=0) or `3` (CPOL=1, CPHA=1); BME280 does not support modes 1/2. **Only settable with `interface: "spi"`** |
-| `pin` | integer, required for GPIO | BCM GPIO number (gpiochip line offset) in range `0`–`1023`, strictly an integer (booleans rejected). **Only allowed — and required — with `interface: "gpio"` (DHT11)**; setting it on I2C/SPI raises `ValueError` |
+| `pin` | integer, required for GPIO | BCM GPIO number (gpiochip line offset) in range `0`–`1023`, strictly an integer (booleans rejected). **Only allowed — and required — with `interface: "gpio"` (DHT11)**; non-null values on I2C/SPI/W1 raise `ValueError` |
 | `gpio_chip` | integer, `0` | GPIO chip index (`0` -> `/dev/gpiochip0`, `1` -> `/dev/gpiochip1`) in range `0`–`1023`, strictly an integer (booleans rejected). **Only settable with `interface: "gpio"`** |
+| `rom` | string or `null`, `null` | 1-Wire ROM ID of a DS18B20; **only settable with `interface: "w1"` (DS18B20)**. Accepts `"28-000000123456"` (sysfs directory name), 12 hex serial digits (`"000000123456"`), or a 16 hex full ROM code starting with `"28"` (`"280000001234560b"`), all normalized to lowercase `"28-xxxxxxxxxxxx"`. Non-`28` family codes (such as `10-` or `22-`) or malformed strings raise `ValueError`. When omitted, the driver auto-selects only if exactly one `28-*` device is present on the bus; otherwise reads fail with an error asking for `rom` |
 | `log_enabled` | boolean, `true` | Whether this sensor is included in periodic writes to `logging.file`; HTTP endpoints still expose it when `false` |
-| `calibration` | object, defaults below | Per-instance calibration parameters (DHT11 only accepts default pressure calibration values; see below) |
-| `options` | object, `{}` | Optional free-form dictionary for driver extensions; must be a JSON object. Built-in `bme280` and `dht11` drivers currently ignore it (bus/GPIO settings use the dedicated fields above) |
+| `calibration` | object, defaults below | Per-instance calibration parameters (DHT11 only accepts default pressure calibration values; DS18B20 accepts only `temp_offset` among offsets — see below) |
+| `options` | object, `{}` | Optional free-form dictionary for driver extensions; must be a JSON object. Built-in `bme280`, `dht11`, and `ds18b20` drivers currently ignore it (bus/GPIO/ROM settings use the dedicated fields above) |
 
 Additional rules:
 
-- `chip_select`, `max_speed_hz`, and `spi_mode` must be integers (booleans rejected) and are only accepted when `interface: "spi"`; providing any of them with `interface: "i2c"` or `"gpio"` raises `ValueError`. Conversely, `address` is rejected whenever `interface` is not `"i2c"` (`spi` and `gpio`).
-- `pin` and `gpio_chip` are only allowed when `interface: "gpio"`, and `bus` is rejected for `gpio`. Internally, GPIO `SensorConfig` objects normalize `bus` and `address` to `None`.
-- In `GET /api/v1/sensors`, I2C sensors report `"interface": "i2c"`, `"bus"`, and `"address"` as a lowercase two-digit hex string such as `"0x76"` (even if configured as a decimal integer). SPI sensors report `"interface": "spi"`, `"bus"`, `"chip_select"`, `"max_speed_hz"`, and `"spi_mode"`, without `"address"`. GPIO sensors report `"interface": "gpio"`, `"gpio_chip"`, and `"pin"`, without `"bus"` or `"address"`.
+- `chip_select`, `max_speed_hz`, and `spi_mode` must be integers (booleans rejected) and are only accepted when `interface: "spi"`; providing any of them with `interface: "i2c"`, `"gpio"`, or `"w1"` raises `ValueError`. Conversely, `address` is rejected whenever `interface` is not `"i2c"` (`spi`, `gpio`, and `w1`).
+- `pin` and `gpio_chip` are only allowed when `interface: "gpio"`, and `bus` is rejected for `gpio` and `w1` in JSON config files. Internally, `SensorConfig` objects for GPIO and 1-Wire (`w1`) normalize `bus` and `address` to `None` (and keep `pin` and `gpio_chip` as `None` on `w1`).
+- `rom` is only allowed when `interface: "w1"`. Setting `rom` on `bme280` or `dht11` is rejected (and `ds18b20` itself only accepts `interface: "w1"`). Which GPIO pin a DS18B20 uses is decided by the kernel `dtoverlay=w1-gpio` overlay (`gpiopin=N`), not by `pin` in JSON config.
+- In `GET /api/v1/sensors`, I2C sensors report `"interface": "i2c"`, `"bus"`, and `"address"` as a lowercase two-digit hex string such as `"0x76"` (even if configured as a decimal integer). SPI sensors report `"interface": "spi"`, `"bus"`, `"chip_select"`, `"max_speed_hz"`, and `"spi_mode"`, without `"address"`. GPIO sensors report `"interface": "gpio"`, `"gpio_chip"`, and `"pin"`, without `"bus"` or `"address"`. DS18B20 (1-Wire) sensors report `"interface": "w1"`, `"rom"`, and `"w1_path"` (default `"/sys/bus/w1/devices"`), without `"bus"`, `"address"`, `"pin"`, or `"gpio_chip"`. When `rom` is not configured, `"rom"` in `describe()` is the ROM auto-detected on the most recent successful read (`null` before any successful read) — a convenient way to look up the ROM and pin it in config.
 
 Single-sensor `interface: "spi"` configuration example (on SPI0 CE0, `/dev/spidev0.0`):
 
@@ -188,11 +190,43 @@ You can also mix BME280 and DHT11 in one `sensors` array:
 }
 ```
 
-> **Note:** `config.example.json` in this repository intentionally keeps only one I2C BME280 so fresh installs without a DHT11 do not poll a default GPIO. Add DHT11 entries to `sensors` as shown above when wiring one.
+Single-sensor DS18B20 example (`interface` omitted defaults to `"w1"`; omit `rom` to auto-detect when only one DS18B20 is present):
+
+```json
+{
+  "sensors": [
+    {
+      "id": "pipe_temp",
+      "driver": "ds18b20",
+      "rom": "28-000000123456",
+      "log_enabled": true,
+      "calibration": {
+        "enabled": true,
+        "temp_offset": 0.0
+      }
+    }
+  ]
+}
+```
+
+When several DS18B20s share one 1-Wire bus, give each one its `rom` (from `ls /sys/bus/w1/devices/`). DS18B20 entries can also be mixed with BME280 and DHT11 in the same `sensors` array:
+
+```json
+{
+  "sensors": [
+    { "id": "indoor_bme280", "driver": "bme280", "interface": "i2c", "bus": 1, "address": "0x77" },
+    { "id": "desk_dht11", "driver": "dht11", "pin": 17 },
+    { "id": "pipe_in", "driver": "ds18b20", "rom": "28-000000123456" },
+    { "id": "pipe_out", "driver": "ds18b20", "rom": "28-000000abcdef" }
+  ]
+}
+```
+
+> **Note:** `config.example.json` in this repository intentionally keeps only one I2C BME280 so fresh installs without a DHT11 or DS18B20 do not poll unwired buses or pins. Add DHT11 or DS18B20 entries to `sensors` as shown above when wiring one.
 
 ## `calibration` fields
 
-temperature, pressure, and humidity offsets; Magnus-formula relative-humidity compensation for temperature offsets (water-vapor partial pressure held constant); and sea-level pressure (QNH) calculation from site altitude using the ISA formula. `Calibration.apply()` processes only the metrics present in the reading: DHT11 supports temperature/humidity offsets and humidity temperature compensation, but not pressure offset or altitude conversion (non-zero `pressure_offset` and non-null `altitude_m` are rejected at config time).
+temperature, pressure, and humidity offsets; Magnus-formula relative-humidity compensation for temperature offsets (water-vapor partial pressure held constant); and sea-level pressure (QNH) calculation from site altitude using the ISA formula. `Calibration.apply()` processes only the metrics present in the reading: DHT11 supports temperature/humidity offsets and humidity temperature compensation, but not pressure offset or altitude conversion (non-zero `pressure_offset` and non-null `altitude_m` are rejected at config time). DS18B20 supports temperature offset only and rejects non-zero `pressure_offset`, non-zero `humidity_offset`, and non-null `altitude_m` at config time.
 
 | Field | Type / default | Description |
 |---|---|---|
@@ -213,18 +247,25 @@ All returned `values` numbers are rounded to two decimal places. Humidity from r
 - `temp_offset`, `humidity_offset`, `rh_temp_compensation`, and `enabled` all work normally: humidity temperature compensation runs first, then `humidity_offset`, then clamping to `0`–`100`.
 - DHT11 has no pressure sensor, so `pressure_offset` must be its default `0.0` (non-zero raises `ValueError`) and `altitude_m` must be `null` (non-null raises `ValueError`). Keeping `pressure_offset: 0.0` and `altitude_m: null` in a shared template block is fine.
 
+**Calibration differences for DS18B20:**
+
+- DS18B20 `values` contain only `temperature_c` (no humidity, pressure, or sea-level pressure), rounded to two decimal places like other sensors. The chip supports 9/10/11/12-bit resolution (default 12-bit is 0.0625 °C steps, handled by the kernel driver), so finer native steps can appear as values such as `21.38` after rounding to two decimals.
+- `temp_offset` and `enabled` work normally. Because `values` has no humidity, `rh_temp_compensation` has no effect on output and `humidity_offset` must stay `0` (non-zero values are rejected at config time, see below) to catch copy-paste mistakes early.
+- DS18B20 has no pressure or humidity sensor, so `pressure_offset` must be `0.0`, `humidity_offset` must be `0.0` (non-zero raises `ValueError`), and `altitude_m` must be `null` (non-null raises `ValueError`). Keeping `pressure_offset: 0.0`, `humidity_offset: 0.0`, and `altitude_m: null` in a shared template block is fine.
+
 ## Configuration precedence and merge rules
 
 Overall precedence for corresponding settings is: **explicit CLI arguments > configuration file > built-in defaults**.
 
 - **General overrides:** `--host`, `--port`, and `--log-interval` override their config-file counterparts when explicitly provided. `--log-file` overrides `logging.file` when explicitly given; when omitted, the config file's `logging.file` (including `null`) is kept, and `log_file` from a calibration file is used as a fallback only if there is still no logging path. `--strict-startup` can force `strict_startup` to `true`, but there is no CLI flag to force a config-file `strict_startup: true` back to `false`.
-- **Implicit default sensor:** when the configuration has no `sensors` array (including no `--config`, a regular config without `sensors`, or a flat calibration document), a default BME280 sensor is created (`driver: "bme280"`, `id: "bme280"`, `interface: "i2c"`, `bus: 1`, `address: "0x77"`); passing `--driver dht11` creates an implicit DHT11 instead (`id` defaults to `"dht11"` and `interface` to `"gpio"`). The following single-sensor CLI options apply to it:
-  - `--driver`, `--sensor-id`, `--bus`, `--address`, `--interface`, `--chip-select`, `--max-speed-hz`, `--spi-mode`, `--pin`, `--gpio-chip`
+- **Implicit default sensor:** when the configuration has no `sensors` array (including no `--config`, a regular config without `sensors`, or a flat calibration document), a default BME280 sensor is created (`driver: "bme280"`, `id: "bme280"`, `interface: "i2c"`, `bus: 1`, `address: "0x77"`); passing `--driver dht11` or `--driver ds18b20` creates an implicit DHT11 (`id` defaults to `"dht11"`, `interface` to `"gpio"`) or implicit DS18B20 (`id` defaults to `"ds18b20"`, `interface` to `"w1"`) instead. The following single-sensor CLI options apply to it:
+  - `--driver`, `--sensor-id`, `--bus`, `--address`, `--interface`, `--chip-select`, `--max-speed-hz`, `--spi-mode`, `--pin`, `--gpio-chip`, `--rom`
   - `--calibration-file` (imports a flat calibration JSON file)
   - `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, `--no-calibration`
-- **SPI constraints for the implicit sensor:** with `--interface spi`, `bus` defaults to `0`, `chip_select` defaults to `0`, `max_speed_hz` to `1000000`, and `spi_mode` to `0`. `--interface spi` and `--address` are mutually exclusive (`ValueError`); `--chip-select`, `--max-speed-hz`, and `--spi-mode` cannot be used for I2C or GPIO (only together with `--interface spi`). For the implicit default sensor `interface` is only set via the `--interface` CLI flag — a top-level `"interface"` key in a JSON config file is not mapped to the implicit sensor (use a `sensors` array to configure `interface` in JSON).
+- **SPI constraints for the implicit sensor:** with `--interface spi`, `bus` defaults to `0`, `chip_select` defaults to `0`, `max_speed_hz` to `1000000`, and `spi_mode` to `0`. `--interface spi` and `--address` are mutually exclusive (`ValueError`); `--chip-select`, `--max-speed-hz`, and `--spi-mode` only work with `--interface spi` (not standalone without `--interface spi`, and not with I2C, GPIO, or `w1`). For the implicit default sensor `interface` is only set via the `--interface` CLI flag — a top-level `"interface"` key in a JSON config file is not mapped to the implicit sensor (use a `sensors` array to configure `interface` in JSON).
 - **GPIO / DHT11 constraints for the implicit sensor:** with `--driver dht11`, `interface` defaults to `"gpio"`; `pin` is required (`--pin`) and `gpio_chip` defaults to `0` (`--gpio-chip`). `--interface gpio` is mutually exclusive with `--address`, `--bus`, `--chip-select`, `--max-speed-hz`, and `--spi-mode`. `--pin` and `--gpio-chip` only work with the `gpio` interface (so they cannot be combined with BME280). With `--driver dht11`, non-zero `--pressure-offset` and `--altitude` are also rejected, as are flat calibration files containing non-zero `pressure_offset` or non-null `altitude_m`.
-- **Explicit `sensors` array conflicts:** if the configuration file contains `sensors`, passing `--driver`, `--sensor-id`, `--bus`, `--address`, `--interface`, `--chip-select`, `--max-speed-hz`, `--spi-mode`, `--pin`, `--gpio-chip`, `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, or `--no-calibration` is rejected (`load_config` raises `ValueError`, and the CLI exits with an error) to avoid silently modifying multiple sensor instances. Put these settings in each sensor's JSON entry instead.
+- **1-Wire / DS18B20 constraints for the implicit sensor:** with `--driver ds18b20`, `interface` defaults to `"w1"` and `rom` is optional (`--rom`; when omitted it auto-selects only if exactly one `28-*` device is on the bus). `--interface w1` is mutually exclusive with `--address`, `--bus`, `--pin`, `--gpio-chip`, and all SPI flags. `--rom` only applies when `interface` is `w1` (so it cannot be used with the default BME280). With `--driver ds18b20`, non-zero `--pressure-offset`, non-zero `--humidity-offset`, and `--altitude` are rejected (`--pressure-offset 0` and `--humidity-offset 0` are fine). Flat calibration files with non-default pressure, humidity, or altitude values are likewise rejected for an implicit DS18B20.
+- **Explicit `sensors` array conflicts:** if the configuration file contains `sensors`, passing `--driver`, `--sensor-id`, `--bus`, `--address`, `--interface`, `--chip-select`, `--max-speed-hz`, `--spi-mode`, `--pin`, `--gpio-chip`, `--rom`, `--temp-offset`, `--pressure-offset`, `--humidity-offset`, `--altitude`, `--no-rh-temp-comp`, or `--no-calibration` is rejected (`load_config` raises `ValueError`, and the CLI exits with an error) to avoid silently modifying multiple sensor instances. Put these settings in each sensor's JSON entry instead.
 - **Special case for `--calibration-file`:** it imports a flat calibration file into the implicit default sensor and may contain calibration keys plus `log_file` / `log_interval_seconds`; any other keys are rejected. Combining it with a config file that defines `sensors` does **not** trigger the conflict above, but its calibration keys are not applied to the instances in `sensors` (configure `calibration` on each multi-sensor entry instead); only `log_file` / `log_interval_seconds` still act as logging fallbacks with the precedence described above. Also, combining a flat-calibration `--config` with `--calibration-file` is rejected.
 - **No implicit calibration loading:** the program never reads calibration JSON from the home directory or any default location automatically; it must be specified explicitly via `--config`, `--calibration-file`, or calibration CLI flags.
 - **Flat calibration JSON via `--config`:** a JSON document is treated as flat calibration when it has no `sensors` key and contains at least one calibration key or `log_file` / `log_interval_seconds`. Its calibration keys map to the default sensor and its `log_file` / `log_interval_seconds` map to logging configuration. Such a document cannot contain any other top-level keys (including `server` or `logging` sections); use a standard structure with `sensors` for multi-sensor or full configurations.
@@ -238,16 +279,17 @@ Run `python3 -m sensor_nexus --help` for the canonical help output.
 | `--config PATH` | Load JSON configuration from `PATH` |
 | `--host HOST`, `--port PORT` | Override HTTP bind host and port (`0`–`65535`) |
 | `--strict-startup` | Force startup sensor checks to be fatal on read failure |
-| `--driver {bme280,dht11}` | Driver for the implicit default sensor (default `bme280`; with `dht11`, defaults `interface` to `gpio` and `id` to `dht11`; not for `sensors` configs) |
-| `--sensor-id ID` | `id` for the implicit default sensor (defaults to `bme280` or `dht11`; not for `sensors` configs) |
-| `--bus N` | I2C/SPI bus number for the implicit default sensor (default `1` for I2C, `0` for SPI; not for GPIO interface) |
-| `--address ADDR` | I2C address for the implicit default sensor, hex (`0x76`) or decimal (`118`); cannot be combined with `--interface spi` or `--interface gpio` |
-| `--interface {i2c,spi,gpio}` | Interface for the implicit default sensor (default `i2c`, or `gpio` when `--driver dht11`; not for `sensors` configs) |
+| `--driver {bme280,dht11,ds18b20}` | Driver for the implicit default sensor (default `bme280`; with `dht11`, defaults `interface` to `gpio` and `id` to `dht11`; with `ds18b20`, defaults `interface` to `w1` and `id` to `ds18b20`; not for `sensors` configs) |
+| `--sensor-id ID` | `id` for the implicit default sensor (defaults to the driver name `bme280` / `dht11` / `ds18b20`; not for `sensors` configs) |
+| `--bus N` | I2C/SPI bus number for the implicit default sensor (default `1` for I2C, `0` for SPI; not for GPIO or `w1` interface) |
+| `--address ADDR` | I2C address for the implicit default sensor, hex (`0x76`) or decimal (`118`); cannot be combined with `--interface spi`, `gpio`, or `w1` |
+| `--interface {i2c,spi,gpio,w1}` | Interface for the implicit default sensor (default `i2c`, `gpio` when `--driver dht11`, or `w1` when `--driver ds18b20`; not for `sensors` configs) |
 | `--chip-select N` | SPI chip-select number for the implicit default sensor (default `0`, range `0`–`255`; requires `--interface spi`) |
 | `--max-speed-hz HZ` | SPI clock in Hz for the implicit default sensor (default `1000000`, range `1`–`10000000`; requires `--interface spi`) |
 | `--spi-mode MODE` | SPI mode for the implicit default sensor, `0` (default) or `3` (requires `--interface spi`) |
 | `--pin N` | BCM GPIO number (line offset) for DHT11 (range `0`–`1023`; required with `--driver dht11`) |
 | `--gpio-chip N` | gpiochip index for DHT11 (default `0` -> `/dev/gpiochip0`, range `0`–`1023`; GPIO interface only) |
+| `--rom ROM` | 1-Wire ROM ID for DS18B20 (such as `28-000000123456`; 12-hex serial or 16-hex full ROM also accepted; `w1` interface only; optional when only one DS18B20 is on the bus) |
 | `--calibration-file PATH` | Import a flat calibration JSON file for the implicit default sensor |
 | `--temp-offset X`, `--pressure-offset X`, `--humidity-offset X` | Override calibration offsets (implicit default sensor) |
 | `--altitude METERS` | Set `altitude_m` (implicit default sensor) |
@@ -270,7 +312,7 @@ When `logging.file` is set to a path:
    {"sensor": "bme280", "driver": "bme280", "timestamp": "2026-01-01T12:00:00+00:00", "values": {"temperature_c": 25.0, "pressure_hpa": 1013.25, "humidity_percent": 50.0}}
    ```
 
-5. If a sensor fails to read during a periodic log pass, an error is printed to stderr and other sensors are still recorded. File write errors are also caught in the background loop and logged to stderr, and logging retries on the next interval. DHT11 log lines have the same envelope as HTTP readings with only `temperature_c` and `humidity_percent` in `values`; the history API and historical charts handle per-sensor metric sets naturally.
+5. If a sensor fails to read during a periodic log pass, an error is printed to stderr and other sensors are still recorded. File write errors are also caught in the background loop and logged to stderr, and logging retries on the next interval. DHT11 log lines have the same envelope as HTTP readings with only `temperature_c` and `humidity_percent` in `values`; DS18B20 log lines have only `temperature_c` in `values`. The history API and historical charts handle per-sensor metric sets naturally.
 
 Operational notes:
 
@@ -279,4 +321,4 @@ Operational notes:
 
 ## Troubleshooting
 
-See [Deployment and troubleshooting](deployment.md#troubleshooting) for configuration errors, port conflicts, permission problems, unreadable sensors, and DHT11 timing errors.
+See [Deployment and troubleshooting](deployment.md#troubleshooting) for configuration errors, port conflicts, permission problems, unreadable sensors, DHT11 timing errors, and DS18B20 1-Wire errors.

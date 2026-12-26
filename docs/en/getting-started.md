@@ -6,7 +6,7 @@ Related: [Hardware](hardware.md) · [Configuration](configuration.md)
 
 ---
 
-Run these commands from the repository root. No installation step is needed for development or manual runs — start with `python3 -m sensor_nexus` (Python 3.10 or newer required), but the matching hardware library (`smbus2` for BME280 I2C, `spidev` for BME280 SPI, `python3-libgpiod` for DHT11 GPIO) must be installed to communicate with real hardware.
+Run these commands from the repository root. No installation step is needed for development or manual runs — start with `python3 -m sensor_nexus` (Python 3.10 or newer required). To communicate with real hardware, install the matching Python library for BME280 I2C (`smbus2`), BME280 SPI (`spidev`), or DHT11 GPIO (`python3-libgpiod`). DS18B20 uses the kernel 1-Wire sysfs interface (`w1_therm`) and needs no Python hardware library, but `dtoverlay=w1-gpio` must be enabled with a reboot first (see [Hardware, wiring, and OS preparation](hardware.md)).
 
 ## 1. Run with defaults
 
@@ -55,6 +55,20 @@ python3 -m sensor_nexus \
 ```
 
 Here the implicit sensor has `id: "dht11"`, `driver: "dht11"`, and `interface: "gpio"` (`--interface gpio` is also accepted explicitly); `pin` is required and `gpio_chip` defaults to `0`. Without `--driver`, defaults remain the original BME280 settings.
+
+To run an implicit default DS18B20 over 1-Wire (assuming `dtoverlay=w1-gpio` is enabled in `/boot/firmware/config.txt` followed by a reboot; the ROM below is a format placeholder — replace it with a real directory name from `ls /sys/bus/w1/devices/`):
+
+```bash
+# With explicit ROM (required when multiple DS18B20s share the bus)
+python3 -m sensor_nexus \
+  --driver ds18b20 --rom 28-000000123456 \
+  --host 0.0.0.0 --port 8000
+
+# Omit --rom to auto-detect when exactly one DS18B20 is on the bus
+python3 -m sensor_nexus --driver ds18b20 --host 0.0.0.0 --port 8000
+```
+
+Here the implicit sensor has `id: "ds18b20"`, `driver: "ds18b20"`, and `interface: "w1"` (`--interface w1` is also accepted explicitly); `bus`, `address`, `pin`, and `gpio_chip` must not be passed. DS18B20 emits only `temperature_c`, so only `--temp-offset` applies — non-zero `--pressure-offset`, non-zero `--humidity-offset`, and `--altitude` are rejected.
 
 To import a flat calibration JSON file instead of individual offset flags:
 

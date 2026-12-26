@@ -10,6 +10,7 @@ from typing import Any
 
 from .calibration import Calibration
 from .sensors import DRIVERS
+from .sensors.ds18b20 import normalize_ds18b20_rom
 
 _SENSOR_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -36,12 +37,19 @@ _SENSOR_KEYS = {
     "spi_mode",
     "pin",
     "gpio_chip",
+    "rom",
 }
 
-_INTERFACES = ("i2c", "spi", "gpio")
+_INTERFACES = ("i2c", "spi", "gpio", "w1")
 _DRIVER_INTERFACES = {
     "bme280": ("i2c", "spi"),
     "dht11": ("gpio",),
+    "ds18b20": ("w1",),
+}
+_DRIVER_DEFAULT_INTERFACE = {
+    "bme280": "i2c",
+    "dht11": "gpio",
+    "ds18b20": "w1",
 }
 _GPIO_MAX_PIN = 1023
 _GPIO_MAX_CHIP = 1023
@@ -53,7 +61,7 @@ _SPI_DEFAULT_MAX_SPEED_HZ = 1_000_000
 def _coerce_interface(value: Any) -> str:
     if not isinstance(value, str) or value not in _INTERFACES:
         raise ValueError(
-            f"interface must be 'i2c', 'spi' or 'gpio', got {value!r}"
+            f"interface must be 'i2c', 'spi', 'gpio' or 'w1', got {value!r}"
         )
     return value
 
@@ -176,6 +184,7 @@ class SensorConfig:
     spi_mode: int | None = None
     pin: int | None = None
     gpio_chip: int | None = None
+    rom: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not _SENSOR_ID_RE.match(self.id):
@@ -187,7 +196,7 @@ class SensorConfig:
                 f"unsupported sensor driver '{self.driver}' "
                 f"(supported: {', '.join(sorted(DRIVERS))})"
             )
-        default_interface = "gpio" if self.driver == "dht11" else "i2c"
+        default_interface = _DRIVER_DEFAULT_INTERFACE.get(self.driver, "i2c")
         self.interface = _coerce_interface(
             self.interface if self.interface is not None else default_interface
         )
@@ -219,6 +228,11 @@ class SensorConfig:
                 f"not interface '{self.interface}'"
             )
 
+        if self.interface != "w1" and self.rom is not None:
+            raise ValueError(
+                f"rom only applies to interface 'w1' (ds18b20), not interface '{self.interface}'"
+            )
+
         if self.interface == "gpio":
             if self.bus is not None:
                 raise ValueError(
@@ -233,6 +247,29 @@ class SensorConfig:
                 )
             self.gpio_chip = _coerce_gpio_int(
                 self.gpio_chip, "gpio_chip", 0, _GPIO_MAX_CHIP
+            )
+        elif self.interface == "w1":
+            if self.bus is not None:
+                raise ValueError(
+                    "bus does not apply to interface 'w1'; 1-Wire bus is configured "
+                    "via 'dtoverlay=w1-gpio' and sensors are selected by 'rom'"
+                )
+            given_gpio = sorted(
+                k
+                for k, v in (("pin", self.pin), ("gpio_chip", self.gpio_chip))
+                if v is not None
+            )
+            if given_gpio:
+                raise ValueError(
+                    f"{', '.join(given_gpio)} only apply to interface 'gpio', "
+                    "not interface 'w1' (1-Wire GPIO pin comes from the w1-gpio overlay)"
+                )
+            self.bus = None
+            self.address = None
+            self.pin = None
+            self.gpio_chip = None
+            self.rom = (
+                normalize_ds18b20_rom(self.rom) if self.rom is not None else None
             )
         else:
             given_gpio = sorted(
@@ -278,6 +315,15 @@ class SensorConfig:
             raise ValueError(
                 "dht11 has no pressure sensor: pressure_offset must be 0 and "
                 "altitude_m must be null"
+            )
+        if self.driver == "ds18b20" and (
+            self.calibration.pressure_offset != 0
+            or self.calibration.humidity_offset != 0
+            or self.calibration.altitude_m is not None
+        ):
+            raise ValueError(
+                "ds18b20 only measures temperature: pressure_offset and humidity_offset "
+                "must be 0 and altitude_m must be null"
             )
 
 
@@ -329,6 +375,7 @@ def load_config(
     spi_mode: int | None = None,
     pin: int | None = None,
     gpio_chip: int | None = None,
+    rom: str | None = None,
     temp_offset: float | None = None,
     pressure_offset: float | None = None,
     humidity_offset: float | None = None,
@@ -341,7 +388,7 @@ def load_config(
     """Build a validated ``AppConfig`` from file settings and CLI overrides.
 
     Precedence: explicit CLI options > config file > defaults.
-    ``--driver``/``--bus``/``--address``/``--sensor-id``/``--interface``/``--pin``
+    ``--driver``/``--bus``/``--address``/``--sensor-id``/``--interface``/``--pin``/``--rom``
     and other single-sensor CLI overrides apply to the implicit default sensor
     (BME280 by default); combining them with a config file that defines ``sensors``
     is rejected to avoid ambiguity.
@@ -426,6 +473,7 @@ def load_config(
                 spi_mode,
                 pin,
                 gpio_chip,
+                rom,
             )
         ) or any(
             v is not None
@@ -433,7 +481,7 @@ def load_config(
         ) or no_rh_temp_comp or no_calibration
         if single_sensor_overrides:
             raise ValueError(
-                "--driver/--bus/--address/--sensor-id/--interface/--pin/--gpio-chip "
+                "--driver/--bus/--address/--sensor-id/--interface/--pin/--gpio-chip/--rom "
                 "and calibration/SPI CLI flags cannot be combined with a config file "
                 "that defines 'sensors'; set them per sensor in the config file"
             )
@@ -453,17 +501,17 @@ def load_config(
                 raise ValueError(
                     f"sensors[{index}]: unsupported sensor driver {entry_driver!r}"
                 )
-            default_interface = "gpio" if entry_driver == "dht11" else "i2c"
+            default_interface = _DRIVER_DEFAULT_INTERFACE.get(entry_driver, "i2c")
             entry_interface = _coerce_interface(entry.get("interface", default_interface))
             if entry_interface != "i2c" and "address" in entry:
                 raise ValueError(
                     f"sensors[{index}]: 'address' is only used for I2C; "
                     f"not used with interface '{entry_interface}'"
                 )
-            if entry_interface == "gpio" and "bus" in entry:
+            if entry_interface not in ("i2c", "spi") and "bus" in entry:
                 raise ValueError(
                     f"sensors[{index}]: 'bus' is only used for I2C/SPI; "
-                    "use 'gpio_chip' with interface 'gpio'"
+                    f"not used with interface '{entry_interface}'"
                 )
             raw_calib = entry.get("calibration", {})
             if not isinstance(raw_calib, dict):
@@ -483,6 +531,7 @@ def load_config(
                     spi_mode=entry.get("spi_mode"),
                     pin=entry.get("pin"),
                     gpio_chip=entry.get("gpio_chip"),
+                    rom=entry.get("rom"),
                 )
             )
         return AppConfig(server=server, logging=logging_cfg, sensors=sensors)
@@ -521,20 +570,16 @@ def load_config(
             f"unsupported sensor driver '{effective_driver}' "
             f"(supported: {', '.join(sorted(DRIVERS))})"
         )
-    default_interface = "gpio" if effective_driver == "dht11" else "i2c"
+    default_interface = _DRIVER_DEFAULT_INTERFACE.get(effective_driver, "i2c")
     effective_interface = _coerce_interface(
         interface if interface is not None else default_interface
     )
-    if effective_interface == "spi" and address is not None:
+    if effective_interface != "i2c" and address is not None:
         raise ValueError(
-            "--address is only valid for I2C sensors; use --chip-select with --interface spi"
-        )
-    if effective_interface == "gpio" and address is not None:
-        raise ValueError(
-            "--address is only valid for I2C sensors; cannot be used with --interface gpio"
+            f"--address is only valid for I2C sensors; cannot be used with --interface {effective_interface}"
         )
 
-    default_sensor_id = "dht11" if effective_driver == "dht11" else "bme280"
+    default_sensor_id = effective_driver
     default_sensor = SensorConfig(
         id=sensor_id if sensor_id is not None else default_sensor_id,
         driver=effective_driver,
@@ -548,5 +593,6 @@ def load_config(
         spi_mode=spi_mode,
         pin=pin,
         gpio_chip=gpio_chip,
+        rom=rom,
     )
     return AppConfig(server=server, logging=logging_cfg, sensors=[default_sensor])
