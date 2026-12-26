@@ -1,5 +1,14 @@
 # AGENTS.md
 
+## Privacy (never commit personal info)
+
+Never write personal or machine-specific information into tracked files, docs, examples, tests, `AGENTS.md`, or commit messages:
+
+- No real hostnames/machine names, usernames, personal home-directory paths, private/public IP addresses of user machines, credentials, or tokens.
+- Do not record host-specific live deployment state (which machine runs which port/service, local drop-in configs) in repo files — describe only generic behavior.
+- Do not copy real calibration offsets, site altitude, or live readings from real sensors into tests or docs; use generic synthetic values (e.g. `25.0` °C, `1013.25` hPa, `50.0` %RH, `altitude_m: 100.0`) and placeholder paths like `/tmp/...`.
+- When inspecting or testing on real machines, keep their details in session context only; read-only inspect host files and never persist them into the repo or git history.
+
 ## Commands
 
 Run from repo root (`tests/*` import `tests.fake_smbus` as a package):
