@@ -1,5 +1,7 @@
 # sensor-nexus
 
+中文 | [English](README-en.md)
+
 运行在树莓派等 Linux 设备上的轻量级传感器 Web API 服务。使用 **Python 标准库 HTTP 服务 + `smbus2`**，无需 pip 安装 Web 框架或创建 venv，适合在 Raspberry Pi OS 上直接运行。
 
 当前支持 **BME280**（温度、气压、相对湿度，I2C 接口），代码按多传感器插件架构组织，后续可接入其他传感器。
