@@ -1,0 +1,28 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "strict_startup": false
+  },
+  "logging": {
+    "file": null,
+    "interval_seconds": 300
+  },
+  "sensors": [
+    {
+      "id": "bme280",
+      "driver": "bme280",
+      "bus": 1,
+      "address": "0x77",
+      "log_enabled": true,
+      "calibration": {
+        "enabled": true,
+        "temp_offset": 0.0,
+        "pressure_offset": 0.0,
+        "humidity_offset": 0.0,
+        "rh_temp_compensation": true,
+        "altitude_m": null
+      }
+    }
+  ]
+}

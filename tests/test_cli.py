@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+class CLITests(unittest.TestCase):
+    def test_version(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-m", "sensor_nexus", "--version"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("sensor-nexus 0.1.0", proc.stdout)
+
+    def test_invalid_config_exits_nonzero(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-m", "sensor_nexus", "--log-interval", "0"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Error: invalid configuration", proc.stderr)
+
+        proc2 = subprocess.run(
+            [sys.executable, "-m", "sensor_nexus", "--address", "0x99"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(proc2.returncode, 0)
+
+    def test_strict_startup_fails_and_closes_sensors(self) -> None:
+        from unittest import mock
+
+        from sensor_nexus.cli import main
+        from sensor_nexus.sensors.base import SensorError
+
+        from tests.fake_smbus import StubSensor
+
+        bad = StubSensor("bme280", error=SensorError("no i2c"))
+        argv = ["sensor-nexus", "--strict-startup", "--port", "0"]
+        with mock.patch("sys.argv", argv), mock.patch(
+            "sensor_nexus.cli.create_sensor", return_value=bad
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                main()
+        self.assertIn("sensor startup check failed", str(ctx.exception.code))
+        self.assertTrue(bad.closed)
+
+    def test_non_strict_startup_continues_and_cleans_up(self) -> None:
+        import contextlib
+        import io
+
+        from unittest import mock
+
+        from sensor_nexus.cli import main
+        from sensor_nexus.sensors.base import SensorError
+
+        from tests.fake_smbus import StubSensor
+
+        bad = StubSensor("bme280", error=SensorError("no i2c"))
+        fake_server = mock.MagicMock()
+        fake_server.server_address = ("127.0.0.1", 12345)
+        fake_server.serve_forever.return_value = None
+        argv = ["sensor-nexus", "--host", "127.0.0.1", "--port", "12345"]
+        with mock.patch("sys.argv", argv), mock.patch(
+            "sensor_nexus.cli.create_sensor", return_value=bad
+        ), mock.patch(
+            "sensor_nexus.cli.SensorNexusHTTPServer", return_value=fake_server
+        ), mock.patch("signal.signal"), contextlib.redirect_stderr(io.StringIO()):
+            main()  # should not raise even though sensor cannot be read
+        fake_server.server_close.assert_called_once()
+        self.assertTrue(bad.closed)
+
+    def test_lifecycle_startup_serves_and_stops_on_sigterm(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-u",
+                "-m",
+                "sensor_nexus",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ],
+            cwd=PROJECT_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = ""
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                line = proc.stderr.readline()
+                if "listening on http://" in line:
+                    break
+                if proc.poll() is not None:
+                    rest = proc.stderr.read()
+                    self.fail(f"process exited early ({proc.returncode}): {line}{rest}")
+            self.assertIn("listening on http://", line, "server did not report bound address")
+            match = re.search(r"http://127\.0\.0\.1:(\d+)", line)
+            self.assertIsNotNone(match, line)
+            port = int(match.group(1))  # type: ignore[union-attr]
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/v1/health", timeout=5
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["status"], "ok")
+
+            # Non-API paths return 404; sensor itself is unreachable without I2C hardware.
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/non-api-path", timeout=5)
+            try:
+                self.assertEqual(ctx.exception.code, 404)
+            finally:
+                ctx.exception.close()
+
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=5), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

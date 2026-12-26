@@ -1,0 +1,27 @@
+[Unit]
+Description=Sensor Nexus HTTP API service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/sensor-nexus
+ExecStart=/usr/bin/python3 -m sensor_nexus --config /etc/sensor-nexus/config.json
+
+# /dev/i2c-* on Raspberry Pi OS belongs to root:i2c (0660).
+# You may run as an unprivileged user that is in the "i2c" group:
+#   sudo usermod -aG i2c sensor
+# and then set User/Group below with SupplementaryGroups=i2c.
+User=root
+Group=root
+#SupplementaryGroups=i2c
+
+Restart=always
+RestartSec=5
+
+# Basic hardening; keep /dev/i2c-* accessible.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

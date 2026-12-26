@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sensor-nexus"
+version = "0.1.0"
+description = "Lightweight sensor Web API service for Raspberry Pi and Linux devices"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+bme280 = ["smbus2>=0.4"]
+dev = []
+
+[project.scripts]
+sensor-nexus = "sensor_nexus.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sensor_nexus*"]

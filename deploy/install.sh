@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Install Sensor Nexus on a Raspberry Pi (run this script ON the target device).
+#
+# Usage:
+#   sudo ./deploy/install.sh            # install/upgrade files, enable systemd unit
+#   sudo ./deploy/install.sh --start    # also start (or restart) the service now
+#
+# Notes:
+# - Never overwrites an existing /etc/sensor-nexus/config.json.
+# - Never kills other processes occupying the HTTP port.
+set -euo pipefail
+
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  echo "Error: please run as root (sudo $0 $*)" >&2
+  exit 1
+fi
+
+START_SERVICE=0
+if [[ ${1:-} == "--start" ]]; then
+  START_SERVICE=1
+elif [[ $# -gt 0 ]]; then
+  echo "Usage: $0 [--start]" >&2
+  exit 2
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+INSTALL_DIR="/opt/sensor-nexus"
+CONFIG_DIR="/etc/sensor-nexus"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+SERVICE_NAME="sensor-nexus.service"
+SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 not found." >&2
+  exit 1
+fi
+
+if ! python3 -c "import smbus2" >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "smbus2 not found; installing python3-smbus2 via apt..."
+    apt-get update
+    apt-get install -y python3-smbus2
+  else
+    echo "Error: Python module 'smbus2' is required but not installed." >&2
+    exit 1
+  fi
+fi
+
+echo "Installing package files into $INSTALL_DIR..."
+mkdir -p "$INSTALL_DIR"
+rm -rf "$INSTALL_DIR/sensor_nexus"
+cp -R "$PROJECT_DIR/sensor_nexus" "$INSTALL_DIR/sensor_nexus"
+find "$INSTALL_DIR/sensor_nexus" -type d -name __pycache__ -prune -exec rm -rf {} +
+if [[ -f "$PROJECT_DIR/README.md" ]]; then
+  cp "$PROJECT_DIR/README.md" "$INSTALL_DIR/README.md"
+fi
+
+mkdir -p "$CONFIG_DIR"
+if [[ -f "$CONFIG_FILE" ]]; then
+  echo "Keeping existing configuration at $CONFIG_FILE"
+else
+  cp "$PROJECT_DIR/config.example.json" "$CONFIG_FILE"
+  echo "Created default configuration at $CONFIG_FILE (edit it to match your wiring/calibration)."
+fi
+
+cp "$PROJECT_DIR/deploy/sensor-nexus.service" "$SERVICE_FILE"
+systemctl daemon-reload
+systemctl enable "$SERVICE_NAME"
+
+# Warn about port conflicts without touching any foreign process.
+CONFIG_PORT="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("server", {}).get("port", 8000))' "$CONFIG_FILE" 2>/dev/null || echo 8000)"
+if command -v ss >/dev/null 2>&1; then
+  if ss -tln 2>/dev/null | awk '{print $4}' | grep -Eq ":${CONFIG_PORT}$"; then
+    echo "WARNING: TCP port $CONFIG_PORT is already in use. Stop the process using it before starting Sensor Nexus." >&2
+  fi
+fi
+
+if [[ "$START_SERVICE" -eq 1 ]]; then
+  systemctl restart "$SERVICE_NAME"
+  systemctl --no-pager status "$SERVICE_NAME" || true
+else
+  echo
+  echo "Installed. Start the service with:"
+  echo "  sudo systemctl start $SERVICE_NAME"
+  echo "Or re-run with --start: sudo $0 --start"
+fi
